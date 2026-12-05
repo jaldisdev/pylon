@@ -35,6 +35,25 @@ from the same version number.
   place in the range, and only the schema-only migrations around it are
   collapsed. Squash names the ones it kept.
 
+### Search and vector indexes
+
+* `pylon-server` runs the index workers for every named `[database.<name>]`
+  connection, not only the base one. A named connection's vector and
+  search indexes, and its partitions, were never maintained: its outboxes
+  filled up and nothing drained them. Each connection's workers start once
+  its database is reachable and has a schema snapshot, without holding up
+  the server, and start over when the database is dropped or recreated.
+* A named connection's search indexes are kept apart from the base
+  connection's. A clone holds the same object IDs as the database it was
+  copied from, so with both indexed into one Meilisearch or OpenSearch,
+  each overwrote and deleted the other's documents and a search on either
+  returned the other's text. A named connection's index names now start
+  with its database name (`mydb_feature__shop__product`), on the writing
+  and the searching side alike. The new `search_index_prefix` key sets the
+  prefix explicitly, or `""` for none; the base connection has none unless
+  it sets one, so existing indexes keep their names. A new clone's indexes
+  start empty — `pylon -d <name> index rebuild` fills them.
+
 ## 0.12.0 — 2026-11-27
 
 ### Migrations

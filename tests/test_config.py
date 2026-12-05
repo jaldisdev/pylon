@@ -264,6 +264,57 @@ class TestLoadConfig:
         assert cfg.search_registry['default'].api_key == 'masterkey'
         assert list(cfg.search_registry) == ['default']
 
+    def test_search_index_prefix_defaults_to_a_named_connections_database(self, toml_dir):
+        d = toml_dir("""
+            [project]
+            schema-dir = "dbschema"
+
+            [database]
+            host = "localhost"
+            port = 5432
+            name = "app"
+            user = "postgres"
+            search_index_prefix = "prod"
+
+            [database.catalyst]
+            name = "App.Catalyst"
+
+            [database.shared]
+            name = "app_shared"
+            search_index_prefix = ""
+
+            [database.remote]
+            dsn = "postgresql://u:p@host:5432/app_remote?sslmode=require"
+
+            [database.custom]
+            search_index_prefix = "feature-x"
+        """)
+        cfg = load_config(d / 'pylon.toml')
+        prefixes = {name: db.search_index_prefix for name, db in cfg.connections.items()}
+        assert cfg.database.search_index_prefix == 'prod'
+        # Not inherited from the base block, and made into a valid index name.
+        assert prefixes == {
+            'default': 'prod',
+            'catalyst': 'app_catalyst',
+            'shared': None,
+            'remote': 'app_remote',
+            'custom': 'feature-x',
+        }
+
+    def test_search_index_prefix_rejects_what_an_index_name_cannot_hold(self, toml_dir):
+        d = toml_dir("""
+            [project]
+            schema-dir = "dbschema"
+
+            [database]
+            dsn = "postgresql://u:p@host/db"
+
+            [database.x]
+            search_index_prefix = "Feature X"
+        """)
+        with pytest.raises(ValueError, match='search_index_prefix'):
+            load_config(d / 'pylon.toml')
+
     def test_search_named_branch(self, toml_dir):
         d = toml_dir("""
             [project]

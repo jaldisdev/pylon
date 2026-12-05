@@ -271,6 +271,21 @@ impl SearchIndexDescriptor {
     }
 }
 
+/// The name a deferred search index has in the search engine itself, for a
+/// database whose `search_index_prefix` is `prefix`.
+///
+/// Databases sharing one Meilisearch/OpenSearch need their own copy of each
+/// index: a clone holds the same object IDs as the database it was copied
+/// from, so with one shared index each would overwrite and delete the
+/// other's documents. Every reader and writer of a search index goes through
+/// this, so they always agree on the name.
+pub fn search_engine_index_name(prefix: Option<&str>, deferred_index_name: &str) -> String {
+    match prefix {
+        Some(prefix) => format!("{prefix}__{deferred_index_name}"),
+        None => deferred_index_name.to_string(),
+    }
+}
+
 /// How a partitioned type's ranges are sized.
 ///
 /// Range partitioning on a time column only — the case declarative

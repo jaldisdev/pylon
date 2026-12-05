@@ -56,9 +56,27 @@ pub struct DatabaseConfig {
     pub password: Option<String>,
     pub pool_min_size: u32,
     pub pool_max_size: u32,
+    /// Put in front of every search-engine index name this database's
+    /// objects are indexed under (`pylon_core::schema::search_engine_index_name`),
+    /// so databases sharing one Meilisearch/OpenSearch keep apart. `None`
+    /// for the base `[database]` unless set; a named connection defaults to
+    /// its database name. Set to `""` to opt out.
+    pub search_index_prefix: Option<String>,
 }
 
 impl DatabaseConfig {
+    /// The Postgres database this connects to: `name`, or the DSN's path.
+    pub fn database_name(&self) -> Option<String> {
+        if let Some(name) = &self.name {
+            return Some(name.clone());
+        }
+        let dsn = self.dsn.as_deref()?;
+        let after_scheme = dsn.split_once("://").map_or(dsn, |(_, rest)| rest);
+        let (_, path) = after_scheme.split_once('/')?;
+        let name = path.split(['?', '#']).next().unwrap_or_default();
+        (!name.is_empty()).then(|| name.to_string())
+    }
+
     /// Resolves to a `postgresql://` DSN string — either `dsn` verbatim
     /// (with a `pylon://` scheme swapped for `postgresql://`, matching
     /// `pylon/client.py::Client.ensure_connected`'s own swap) or built from
@@ -228,6 +246,7 @@ const DATABASE_SCALAR_KEYS: &[&str] = &[
     "password_env",
     "pool_min_size",
     "pool_max_size",
+    "search_index_prefix",
 ];
 const SEARCH_SCALAR_KEYS: &[&str] = &[
     "host",
@@ -334,7 +353,48 @@ fn build_database(raw: &Table) -> Result<DatabaseConfig> {
         password,
         pool_min_size,
         pool_max_size,
+        search_index_prefix: explicit_search_index_prefix(raw)?.flatten(),
     })
+}
+
+/// `search_index_prefix` as written in one config block: `None` when the
+/// key is absent, `Some(None)` when it is `""` (no prefix). Search engines
+/// differ in what an index name may hold — OpenSearch takes no uppercase —
+/// so only what every backend accepts is allowed.
+fn explicit_search_index_prefix(raw: &Table) -> Result<Option<Option<String>>> {
+    let Some(value) = raw.get("search_index_prefix") else {
+        return Ok(None);
+    };
+    let Some(prefix) = value.as_str() else {
+        return Err(Error::Invalid(
+            "DatabaseConfig: search_index_prefix must be a string.".to_string(),
+        ));
+    };
+    if prefix.is_empty() {
+        return Ok(Some(None));
+    }
+    if !prefix.chars().all(is_index_name_char) {
+        return Err(Error::Invalid(format!(
+            "DatabaseConfig: search_index_prefix may only hold lowercase letters, digits, '_' and '-', got {prefix:?}."
+        )));
+    }
+    Ok(Some(Some(prefix.to_string())))
+}
+
+fn is_index_name_char(c: char) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'
+}
+
+/// A named connection's prefix when it sets none: its database name, made
+/// into a valid index name. A clone is usually a copy of the base database,
+/// with the same object IDs, so it has to index somewhere else by default.
+fn default_search_index_prefix(db: &DatabaseConfig, connection: &str) -> String {
+    db.database_name()
+        .unwrap_or_else(|| connection.to_string())
+        .to_lowercase()
+        .chars()
+        .map(|c| if is_index_name_char(c) { c } else { '_' })
+        .collect()
 }
 
 fn build_search(raw: &Table) -> Result<SearchConfig> {
@@ -529,7 +589,14 @@ fn parse_config_file(toml_path: PathBuf) -> Result<Config> {
             continue;
         }
         if let Some(sub) = value.as_table() {
-            connections.insert(key.clone(), build_database(&merged_with(&base_db_raw, sub))?);
+            let mut db = build_database(&merged_with(&base_db_raw, sub))?;
+            // Never inherited from the base block: a prefix shared with it
+            // is the collision the prefix exists to prevent.
+            db.search_index_prefix = match explicit_search_index_prefix(sub)? {
+                Some(explicit) => explicit,
+                None => Some(default_search_index_prefix(&db, key)),
+            };
+            connections.insert(key.clone(), db);
         }
     }
 
@@ -797,6 +864,64 @@ mod tests {
         // Inherited from the base block, not re-specified.
         assert_eq!(staging.host.as_deref(), Some("localhost"));
         assert_eq!(staging.user.as_deref(), Some("postgres"));
+    }
+
+    #[test]
+    fn search_index_prefix_defaults_to_a_named_connections_database() {
+        let dir = ScratchDir::new("search-prefix");
+        dir.write_toml(
+            r#"
+            [project]
+            schema-dir = "dbschema"
+
+            [database]
+            host = "localhost"
+            port = 5432
+            name = "app"
+            user = "postgres"
+            search_index_prefix = "prod"
+
+            [database.catalyst]
+            name = "App.Catalyst"
+
+            [database.shared]
+            name = "app_shared"
+            search_index_prefix = ""
+
+            [database.remote]
+            dsn = "postgresql://u:p@host:5432/app_remote?sslmode=require"
+
+            [database.custom]
+            search_index_prefix = "feature-x"
+            "#,
+        );
+        let config = load_config(Some(&dir.0)).unwrap();
+        let prefix = |name: &str| config.connections[name].search_index_prefix.clone();
+        assert_eq!(config.database.search_index_prefix.as_deref(), Some("prod"));
+        // Not inherited from the base block, and made into a valid index name.
+        assert_eq!(prefix("catalyst").as_deref(), Some("app_catalyst"));
+        assert_eq!(prefix("shared"), None);
+        assert_eq!(prefix("remote").as_deref(), Some("app_remote"));
+        assert_eq!(prefix("custom").as_deref(), Some("feature-x"));
+    }
+
+    #[test]
+    fn search_index_prefix_rejects_what_an_index_name_cannot_hold() {
+        let dir = ScratchDir::new("search-prefix-bad");
+        dir.write_toml(
+            r#"
+            [project]
+            schema-dir = "dbschema"
+
+            [database]
+            dsn = "postgresql://u:p@host/db"
+
+            [database.x]
+            search_index_prefix = "Feature X"
+            "#,
+        );
+        let err = load_config(Some(&dir.0)).unwrap_err().to_string();
+        assert!(err.contains("search_index_prefix"), "{err}");
     }
 
     #[test]

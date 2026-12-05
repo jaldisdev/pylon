@@ -936,19 +936,22 @@ async def _compile_and_resolve(
         search_cfg = config.search_registry.get('default')
         if search_cfg is None:
             raise InterfaceError('fts::search requires [search] config in pylon.toml')
+        from pylon._core import search_engine_index_name
+
         base_url = f'http://{search_cfg.host}:{search_cfg.port}'
         size = plan['size'] or 100
+        index = search_engine_index_name(config.database.search_index_prefix, plan['index_name'])
         if plan['backend'] == 'meilisearch':
             from pylon.search.meilisearch import MeilisearchClient
 
             async with MeilisearchClient(base_url, api_key=search_cfg.api_key) as client:
-                hits = await client.search(plan['index_name'], query_text or '', size=size)
+                hits = await client.search(index, query_text or '', size=size)
         else:
             from pylon.search.opensearch import OpenSearchClient
 
             auth = (search_cfg.user, search_cfg.password) if search_cfg.user else None
             async with OpenSearchClient(base_url, auth=auth) as client:
-                hits = await client.search(plan['index_name'], query_text or '', size=size)
+                hits = await client.search(index, query_text or '', size=size)
         ids = [h[0] for h in hits]
         scores = [h[1] for h in hits]
         extra = {'__deferred_ids__': ids, '__deferred_scores__': scores}

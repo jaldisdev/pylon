@@ -38,6 +38,8 @@ On startup, `pylon-server` spawns whatever background workers your schema and `p
 
 A worker that fails to start (missing config, bad client construction) logs a message and is skipped — not a startup-fatal error, unlike the database connection itself.
 
+Every named `[database.<name>]` connection gets its own vector-index, search-index and partition-maintenance workers, the same as the base connection; its search workers write under that connection's [`search_index_prefix`](config.md#branch-configs). A named connection never holds up startup: until its database can be reached and has a schema snapshot, its workers wait and retry, and if one of them stops (the database was dropped or recreated) they are all restarted against the freshly read schema. The cache-invalidation worker stays with the base connection only.
+
 ### Signals are the one worker never spawned here
 
 **`@pylon.signal` handlers never run inside `pylon-server`, under any flag combination.** A registered signal handler is a live Python callable (see [Signals](schema/signals.md)) — `pylon-server` is pure Rust and has nothing to invoke it with. There's no `--signals-worker` flag because there's nothing here for it to toggle.

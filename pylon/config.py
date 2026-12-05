@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import os
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -67,8 +67,18 @@ class DatabaseConfig:
     password: str | None = None
     pool_min_size: int = 2
     pool_max_size: int = 10
+    # Put in front of every search-engine index name this database's objects
+    # are indexed under, so databases sharing one Meilisearch/OpenSearch keep
+    # apart. None for the base [database] unless set; a named connection
+    # defaults to its database name.
+    search_index_prefix: str | None = None
 
     def __post_init__(self) -> None:
+        if self.search_index_prefix is not None and not _is_index_prefix(self.search_index_prefix):
+            raise ValueError(
+                "DatabaseConfig: search_index_prefix may only hold lowercase letters, digits, '_' and '-', "
+                f'got {self.search_index_prefix!r}.'
+            )
         if self.dsn is None:
             missing = [k for k in ('host', 'port', 'name', 'user') if getattr(self, k) is None]
             if missing:
@@ -79,6 +89,44 @@ class DatabaseConfig:
             raise ValueError('DatabaseConfig: pool_min_size must be >= 1.')
         if self.pool_max_size < self.pool_min_size:
             raise ValueError('DatabaseConfig: pool_max_size must be >= pool_min_size.')
+
+    @property
+    def database_name(self) -> str | None:
+        """The Postgres database this connects to: *name*, or the DSN's path."""
+        if self.name is not None:
+            return self.name
+        if self.dsn is None:
+            return None
+        from urllib.parse import urlparse
+
+        return urlparse(self.dsn).path.lstrip('/') or None
+
+
+_INDEX_PREFIX_CHARS = frozenset('abcdefghijklmnopqrstuvwxyz0123456789_-')
+
+
+def _is_index_prefix(prefix: str) -> bool:
+    # Only what every search backend accepts in an index name — OpenSearch takes no uppercase.
+    return bool(prefix) and set(prefix) <= _INDEX_PREFIX_CHARS
+
+
+def _explicit_search_index_prefix(raw: dict[str, object]) -> tuple[bool, str | None]:
+    """`search_index_prefix` as written in one config block: ``(False, None)``
+    when absent, ``(True, None)`` when ``""`` (no prefix)."""
+    if 'search_index_prefix' not in raw:
+        return False, None
+    value = raw['search_index_prefix']
+    if not isinstance(value, str):
+        raise ValueError('DatabaseConfig: search_index_prefix must be a string.')
+    return True, value or None
+
+
+def _default_search_index_prefix(db: DatabaseConfig, connection: str) -> str:
+    """A named connection's prefix when it sets none: its database name, made
+    into a valid index name. A clone is usually a copy of the base database,
+    with the same object IDs, so it has to index somewhere else by default."""
+    name = (db.database_name or connection).lower()
+    return ''.join(c if c in _INDEX_PREFIX_CHARS else '_' for c in name)
 
 
 # ---------------------------------------------------------------------------
@@ -311,8 +359,9 @@ def _resolve_secret(raw: dict[str, object], secret_key: str, env_key: str) -> st
 def _build_database(raw: dict[str, object]) -> DatabaseConfig:
     pool_min = int(raw.get('pool_min_size', 2))  # type: ignore[arg-type]
     pool_max = int(raw.get('pool_max_size', 10))  # type: ignore[arg-type]
+    _, prefix = _explicit_search_index_prefix(raw)
     if dsn := raw.get('dsn'):
-        return DatabaseConfig(dsn=str(dsn), pool_min_size=pool_min, pool_max_size=pool_max)
+        return DatabaseConfig(dsn=str(dsn), pool_min_size=pool_min, pool_max_size=pool_max, search_index_prefix=prefix)
     password = _resolve_secret(raw, 'password', 'password_env')
     return DatabaseConfig(
         host=str(raw['host']),
@@ -322,6 +371,7 @@ def _build_database(raw: dict[str, object]) -> DatabaseConfig:
         password=password,
         pool_min_size=pool_min,
         pool_max_size=pool_max,
+        search_index_prefix=prefix,
     )
 
 
@@ -387,7 +437,18 @@ _RESERVED_TOP_LEVEL = frozenset({'project', 'database', 'search', 'models'})
 # Known scalar keys in each section — sub-tables within a section are named
 # connections/branches.
 _DATABASE_SCALAR_KEYS = frozenset(
-    {'dsn', 'host', 'port', 'name', 'user', 'password', 'password_env', 'pool_min_size', 'pool_max_size'}
+    {
+        'dsn',
+        'host',
+        'port',
+        'name',
+        'user',
+        'password',
+        'password_env',
+        'pool_min_size',
+        'pool_max_size',
+        'search_index_prefix',
+    }
 )
 # A key this set does not name is taken for a named connection, and dropped when it is not a
 # sub-table either — which is how `backend = "meilisearch"` parsed as the default it overrides.
@@ -452,8 +513,13 @@ def load_config(path: str | Path | None = None) -> Config:
     for key, value in raw_db.items():
         if key in _DATABASE_SCALAR_KEYS or not isinstance(value, dict):
             continue
-        merged = {**base_db_raw, **value}
-        connections[key] = _build_database(merged)
+        db = _build_database({**base_db_raw, **value})
+        # Never inherited from the base block: a prefix shared with it is the
+        # collision the prefix exists to prevent.
+        explicit, prefix = _explicit_search_index_prefix(value)
+        connections[key] = replace(
+            db, search_index_prefix=prefix if explicit else _default_search_index_prefix(db, key)
+        )
 
     # ------------------------------------------------------------------
     # [search]

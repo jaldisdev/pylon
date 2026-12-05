@@ -257,6 +257,49 @@ class TestCompileAndBind:
             _compile_and_bind('select 1', {})
 
 
+class TestSearchIndexPrefix:
+    """A search reads the index the worker for *its own* database writes —
+    a clone sharing the search engine with the database it was copied from
+    must not read that one's documents."""
+
+    def _searched_index(self, prefix: str | None) -> str:
+        from pylon.client import _compile_and_resolve
+        from pylon.config import Config, ProjectConfig, SearchConfig
+
+        compiled = MagicMock()
+        compiled.param_names = ['__deferred_ids__', '__deferred_scores__']
+        compiled.inference_plan = {
+            'kind': 'search',
+            'backend': 'meilisearch',
+            'index_name': 'blog__post',
+            'size': None,
+            'query_param_name': 'query',
+            'query_literal': None,
+        }
+        search = MagicMock()
+        search.search = AsyncMock(return_value=[])
+        client = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=search)
+        client.__aexit__ = AsyncMock(return_value=False)
+        config = Config(
+            database=DatabaseConfig(dsn='postgresql://u@h/app_catalyst', search_index_prefix=prefix),
+            project=ProjectConfig(schema_dir='.'),
+            search=SearchConfig(host='localhost', port=7700, backend='meilisearch'),
+        )
+        with (
+            patch('pylon.query.compile', return_value=compiled),
+            patch('pylon.search.meilisearch.MeilisearchClient', return_value=client),
+        ):
+            run(_compile_and_resolve('select fts::search(blog::Post, <str>$query)', {'query': 'x'}, config))
+        return search.search.await_args.args[0]
+
+    def test_a_prefixed_database_searches_its_own_index(self):
+        assert self._searched_index('app_catalyst') == 'app_catalyst__blog__post'
+
+    def test_an_unprefixed_database_keeps_the_bare_name(self):
+        assert self._searched_index(None) == 'blog__post'
+
+
 class TestBindDeferred:
     """`_bind_deferred` — the parameters of a query whose search or embedding
     runs before its SQL does."""

@@ -104,16 +104,11 @@ async fn serve(
         .schema()
         .await
         .map_err(|e| Error::Invalid(format!("failed to load the schema snapshot: {e}")))?;
-    let worker_handles = match state.config.connections.get("default") {
-        Some(db) => crate::workers::spawn(
-            &main_schema,
-            &state.config,
-            &db.dsn_string(),
-            state.cache.clone(),
-            worker_toggles,
-        ),
-        None => Vec::new(),
+    let mut worker_handles = match state.config.connections.get("default") {
+        Some(db) => crate::workers::spawn(&main_schema, &state.config, db, state.cache.clone(), worker_toggles),
+        None => tokio::task::JoinSet::new(),
     };
+    let mut named_worker_handles = crate::workers::spawn_named(&state.config, worker_toggles);
 
     // `--no-http`: skip binding a port entirely — just run the background
     // workers spawned above and block until Ctrl+C, for a pure worker
@@ -125,9 +120,8 @@ async fn serve(
             .await
             .map_err(|e| Error::Invalid(format!("failed to listen for ctrl-c: {e}")))?;
         eprintln!("pylon-server: shutting down");
-        for handle in &worker_handles {
-            handle.abort();
-        }
+        worker_handles.abort_all();
+        named_worker_handles.abort_all();
         return Ok(());
     }
 
@@ -161,9 +155,8 @@ async fn serve(
             _ = tokio::signal::ctrl_c() => {
                 eprintln!("pylon-server: shutting down");
                 // Cancel every background worker task before returning.
-                for handle in &worker_handles {
-                    handle.abort();
-                }
+                worker_handles.abort_all();
+                named_worker_handles.abort_all();
                 return Ok(());
             }
         }

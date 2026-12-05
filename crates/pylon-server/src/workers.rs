@@ -21,7 +21,9 @@
 //! LISTEN/NOTIFY loops as Tokio tasks on server startup, mirroring
 //! `pylon/cli/commands/worker.py::build_worker_tasks(schema, config,
 //! shared_cache=True)`'s own worker set (`asyncio.ensure_future`'d there,
-//! `tokio::spawn`'d here — cancelled on shutdown either way).
+//! `tokio::spawn`'d here — cancelled on shutdown either way). Every
+//! configured connection gets its own index and partition workers, not just
+//! the base one: a named connection's database has its own outboxes.
 //!
 //! The signals dispatcher is deliberately excluded here (unlike every
 //! other worker `build_worker_tasks` can return) — it needs a live
@@ -39,8 +41,9 @@ use pylon_core::schema::{SchemaDescriptor, SearchBackend};
 use pylon_workers::{
     CacheInvalidationWorker, MeilisearchClient, OpenSearchClient, ProviderConfig, SearchIndexWorker, VectorIndexWorker,
 };
+use tokio::task::JoinSet;
 
-use crate::config::{ApiStyle, Config};
+use crate::config::{ApiStyle, Config, DatabaseConfig};
 
 /// How the index workers claim and poll. Not configurable: this server is
 /// the only thing that runs them, so there's no second implementation for
@@ -73,130 +76,48 @@ pub struct WorkerToggles {
     pub cache: Option<bool>,
 }
 
-/// Spawns whatever background workers `schema`/`config` imply as detached
-/// Tokio tasks, returning their `JoinHandle`s so the caller can abort them
-/// on shutdown. A worker that fails to start (missing config, bad HTTP
-/// client construction) logs and is simply skipped — mirrors
-/// `build_worker_tasks`'s own `log.warning(...); continue` pattern, not a
-/// startup-fatal condition (unlike the base DB connection itself).
+/// Spawns whatever background workers the base `[database]` connection's
+/// `schema` and `config` imply, into a `JoinSet` that aborts them all when
+/// dropped. A worker that fails to start (missing config, bad HTTP client
+/// construction) logs and is simply skipped — mirrors `build_worker_tasks`'s
+/// own `log.warning(...); continue` pattern, not a startup-fatal condition
+/// (unlike the base DB connection itself).
 pub fn spawn(
     schema: &SchemaDescriptor,
     config: &Config,
-    dsn: &str,
+    db: &DatabaseConfig,
     cache: Option<Arc<pylon_cache::Cache>>,
     toggles: WorkerToggles,
-) -> Vec<tokio::task::JoinHandle<()>> {
+) -> JoinSet<()> {
     // Wires pylon-pgcon's pool-wait hook to the Prometheus histogram. Done
     // here because this is the first thing a serving process runs that knows
     // metrics are wanted at all.
     pylon_workers::metrics::install_pool_wait_observer();
 
-    let mut handles = Vec::new();
-
-    if toggles.vector == Some(false) {
-        eprintln!("pylon-server: VectorIndexWorker disabled (--disable-vector-worker)");
-    } else {
-        let providers = build_providers(schema, config);
-        if !providers.is_empty() {
-            match VectorIndexWorker::new(schema.clone(), providers) {
-                Ok(worker) => {
-                    eprintln!("pylon-server: VectorIndexWorker started");
-                    handles.push(spawn_index_worker(dsn.to_string(), worker, "VectorIndexWorker"));
-                }
-                Err(e) => eprintln!("pylon-server: failed to start VectorIndexWorker: {e}"),
-            }
-        }
-    }
-
-    if toggles.search == Some(false) {
-        eprintln!("pylon-server: search index workers disabled (--disable-search-worker)");
-    } else {
-        let want_opensearch = schema.types.iter().any(|t| {
-            t.search_indexes
-                .iter()
-                .any(|si| si.backend == SearchBackend::OpenSearch)
-        });
-        let want_meilisearch = schema.types.iter().any(|t| {
-            t.search_indexes
-                .iter()
-                .any(|si| si.backend == SearchBackend::Meilisearch)
-        });
-
-        if want_opensearch {
-            match config.search.get("default") {
-                None => eprintln!(
-                    "pylon-server: SearchIndex(backend=OpenSearch) declared but no [search] config found; skipping"
-                ),
-                Some(search_cfg) => {
-                    let base_url = format!("http://{}:{}", search_cfg.host, search_cfg.port);
-                    let auth = search_cfg.user.as_deref().zip(search_cfg.password.as_deref());
-                    match OpenSearchClient::new(&base_url, auth, SEARCH_TIMEOUT) {
-                        Ok(client) => {
-                            eprintln!("pylon-server: OpenSearchWorker started  base_url={base_url}");
-                            let worker = SearchIndexWorker::new(schema.clone(), client, "OpenSearch");
-                            handles.push(spawn_index_worker(dsn.to_string(), worker, "OpenSearchWorker"));
-                        }
-                        Err(e) => eprintln!("pylon-server: failed to start OpenSearchWorker: {e}"),
-                    }
-                }
-            }
-        }
-
-        if want_meilisearch {
-            match config.search.get("default") {
-                None => eprintln!(
-                    "pylon-server: SearchIndex(backend=Meilisearch) declared but no [search] config found; skipping"
-                ),
-                Some(search_cfg) => {
-                    let base_url = format!("http://{}:{}", search_cfg.host, search_cfg.port);
-                    match MeilisearchClient::new(&base_url, search_cfg.api_key.as_deref(), SEARCH_TIMEOUT) {
-                        Ok(client) => {
-                            eprintln!("pylon-server: MeilisearchWorker started  base_url={base_url}");
-                            let worker = SearchIndexWorker::new(schema.clone(), client, "Meilisearch");
-                            handles.push(spawn_index_worker(dsn.to_string(), worker, "MeilisearchWorker"));
-                        }
-                        Err(e) => eprintln!("pylon-server: failed to start MeilisearchWorker: {e}"),
-                    }
-                }
-            }
-        }
-    }
+    let mut set = JoinSet::new();
+    let dsn = db.dsn_string();
+    database_workers(&mut set, schema, config, db, "", toggles);
 
     if toggles.cache == Some(false) {
         if cache.is_some() {
             eprintln!("pylon-server: CacheInvalidationWorker disabled (--disable-cache-worker)");
         }
     } else if let Some(cache) = cache {
-        let dsn = dsn.to_string();
         eprintln!(
             "pylon-server: CacheInvalidationWorker started (shared cache)  channel={}",
             pylon_workers::CACHE_NOTIFY_CHANNEL
         );
-        handles.push(tokio::spawn(async move {
+        set.spawn(async move {
             match CacheInvalidationWorker::connect_with_cache(&dsn, cache).await {
                 Ok(worker) => worker.run().await,
                 Err(e) => eprintln!("pylon-server: failed to start CacheInvalidationWorker: {e}"),
             }
-        }));
+        });
     } else if toggles.cache == Some(true) {
         eprintln!(
             "pylon-server: --cache-worker given but [cache].enabled = false in pylon.toml; \
              no cache handle to attach to, so there's nothing to invalidate"
         );
-    }
-
-    // Partition maintenance: only started when the schema actually declares
-    // a partitioned type, so an ordinary schema pays nothing for it.
-    if schema.types.iter().any(|t| t.partition.is_some()) {
-        let dsn = dsn.to_string();
-        eprintln!("pylon-server: PartitionMaintenanceWorker started");
-        handles.push(tokio::spawn(async move {
-            if let Err(e) =
-                pylon_workers::run_partition_maintenance(&dsn, pylon_workers::DEFAULT_MAINTENANCE_INTERVAL).await
-            {
-                eprintln!("pylon-server: PartitionMaintenanceWorker exited: {e}");
-            }
-        }));
     }
 
     // Said out loud, not just documented at the top of this module: every
@@ -211,18 +132,190 @@ pub fn spawn(
         );
     }
 
-    handles
+    set
 }
 
-fn spawn_index_worker<P>(dsn: String, worker: P, label: &'static str) -> tokio::task::JoinHandle<()>
+/// Runs the per-database workers for every named `[database.<name>]`
+/// connection, one supervising task each.
+///
+/// A named connection is usually a clone that comes and goes, so it never
+/// holds up startup: until it can be reached and has a schema snapshot, its
+/// supervisor waits and tries again; when one of its workers stops (the
+/// database dropped or recreated), the rest are stopped too and the set is
+/// started over against a freshly read schema.
+///
+/// The cache invalidation worker is not among them: it evicts from the one
+/// cache this process shares across connections, and stays with the base.
+pub fn spawn_named(config: &Config, toggles: WorkerToggles) -> JoinSet<()> {
+    let mut set = JoinSet::new();
+    for (name, db) in &config.connections {
+        if name == "default" {
+            continue;
+        }
+        set.spawn(supervise(name.clone(), db.clone(), config.clone(), toggles));
+    }
+    set
+}
+
+async fn supervise(name: String, db: DatabaseConfig, config: Config, toggles: WorkerToggles) {
+    let tag = format!("[{name}] ");
+    let mut waiting = false;
+    loop {
+        match read_schema(&db).await {
+            Err(e) => {
+                if !waiting {
+                    eprintln!("pylon-server: {tag}workers waiting for the database: {e}");
+                    waiting = true;
+                }
+            }
+            Ok(schema) => {
+                waiting = false;
+                let mut workers = JoinSet::new();
+                database_workers(&mut workers, &schema, &config, &db, &tag, toggles);
+                if workers.is_empty() {
+                    return;
+                }
+                workers.join_next().await;
+                eprintln!("pylon-server: {tag}a worker stopped; restarting this connection's workers");
+                workers.shutdown().await;
+            }
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// The connection's schema snapshot, read over a connection of its own so
+/// a database recreated since the last attempt is read afresh.
+async fn read_schema(db: &DatabaseConfig) -> pylon_client::Result<SchemaDescriptor> {
+    pylon_client::Client::builder(db.dsn_string())
+        .max_pool_size(1)
+        .build()?
+        .schema()
+        .await
+}
+
+/// The workers each database needs for itself: its vector and search
+/// indexes, and partition maintenance. `tag` names a named connection in
+/// the log lines (empty for the base).
+fn database_workers(
+    set: &mut JoinSet<()>,
+    schema: &SchemaDescriptor,
+    config: &Config,
+    db: &DatabaseConfig,
+    tag: &str,
+    toggles: WorkerToggles,
+) {
+    let dsn = db.dsn_string();
+
+    if toggles.vector == Some(false) {
+        eprintln!("pylon-server: {tag}VectorIndexWorker disabled (--disable-vector-worker)");
+    } else {
+        let providers = build_providers(schema, config);
+        if !providers.is_empty() {
+            match VectorIndexWorker::new(schema.clone(), providers) {
+                Ok(worker) => {
+                    eprintln!("pylon-server: {tag}VectorIndexWorker started");
+                    spawn_index_worker(set, dsn.clone(), worker, format!("{tag}VectorIndexWorker"));
+                }
+                Err(e) => eprintln!("pylon-server: {tag}failed to start VectorIndexWorker: {e}"),
+            }
+        }
+    }
+
+    if toggles.search == Some(false) {
+        eprintln!("pylon-server: {tag}search index workers disabled (--disable-search-worker)");
+    } else {
+        let want_opensearch = schema.types.iter().any(|t| {
+            t.search_indexes
+                .iter()
+                .any(|si| si.backend == SearchBackend::OpenSearch)
+        });
+        let want_meilisearch = schema.types.iter().any(|t| {
+            t.search_indexes
+                .iter()
+                .any(|si| si.backend == SearchBackend::Meilisearch)
+        });
+
+        let prefix = db.search_index_prefix.clone();
+        if want_opensearch {
+            match config.search.get("default") {
+                None => eprintln!(
+                    "pylon-server: {tag}SearchIndex(backend=OpenSearch) declared but no [search] config found; skipping"
+                ),
+                Some(search_cfg) => {
+                    let base_url = format!("http://{}:{}", search_cfg.host, search_cfg.port);
+                    let auth = search_cfg.user.as_deref().zip(search_cfg.password.as_deref());
+                    match OpenSearchClient::new(&base_url, auth, SEARCH_TIMEOUT) {
+                        Ok(client) => {
+                            eprintln!(
+                                "pylon-server: {tag}OpenSearchWorker started  base_url={base_url}{}",
+                                prefix_note(&prefix)
+                            );
+                            let worker = SearchIndexWorker::new(schema.clone(), client, "OpenSearch")
+                                .with_index_prefix(prefix.clone());
+                            spawn_index_worker(set, dsn.clone(), worker, format!("{tag}OpenSearchWorker"));
+                        }
+                        Err(e) => eprintln!("pylon-server: {tag}failed to start OpenSearchWorker: {e}"),
+                    }
+                }
+            }
+        }
+
+        if want_meilisearch {
+            match config.search.get("default") {
+                None => eprintln!(
+                    "pylon-server: {tag}SearchIndex(backend=Meilisearch) declared but no [search] config found; skipping"
+                ),
+                Some(search_cfg) => {
+                    let base_url = format!("http://{}:{}", search_cfg.host, search_cfg.port);
+                    match MeilisearchClient::new(&base_url, search_cfg.api_key.as_deref(), SEARCH_TIMEOUT) {
+                        Ok(client) => {
+                            eprintln!(
+                                "pylon-server: {tag}MeilisearchWorker started  base_url={base_url}{}",
+                                prefix_note(&prefix)
+                            );
+                            let worker = SearchIndexWorker::new(schema.clone(), client, "Meilisearch")
+                                .with_index_prefix(prefix.clone());
+                            spawn_index_worker(set, dsn.clone(), worker, format!("{tag}MeilisearchWorker"));
+                        }
+                        Err(e) => eprintln!("pylon-server: {tag}failed to start MeilisearchWorker: {e}"),
+                    }
+                }
+            }
+        }
+    }
+
+    // Partition maintenance: only started when the schema actually declares
+    // a partitioned type, so an ordinary schema pays nothing for it.
+    if schema.types.iter().any(|t| t.partition.is_some()) {
+        let tag = tag.to_string();
+        eprintln!("pylon-server: {tag}PartitionMaintenanceWorker started");
+        set.spawn(async move {
+            if let Err(e) =
+                pylon_workers::run_partition_maintenance(&dsn, pylon_workers::DEFAULT_MAINTENANCE_INTERVAL).await
+            {
+                eprintln!("pylon-server: {tag}PartitionMaintenanceWorker exited: {e}");
+            }
+        });
+    }
+}
+
+fn prefix_note(prefix: &Option<String>) -> String {
+    prefix
+        .as_deref()
+        .map(|p| format!("  index_prefix={p}"))
+        .unwrap_or_default()
+}
+
+fn spawn_index_worker<P>(set: &mut JoinSet<()>, dsn: String, worker: P, label: String)
 where
     P: pylon_workers::index_worker::BatchProcessor + 'static,
 {
-    tokio::spawn(async move {
+    set.spawn(async move {
         if let Err(e) = pylon_workers::index_worker::run(&dsn, BATCH_SIZE, POLL_INTERVAL, worker).await {
             eprintln!("pylon-server: {label} exited: {e}");
         }
-    })
+    });
 }
 
 /// Mirrors `worker.py::_build_providers` — resolves each schema

@@ -2027,6 +2027,14 @@ fn compute_migration_id(body: &str, onto: &str, squashed: Option<Vec<String>>) -
     core::migration::compute_id(body, onto, &squashed.unwrap_or_default())
 }
 
+/// The name a deferred search index has in the search engine for a database
+/// whose `search_index_prefix` is `prefix`.
+#[pyfunction]
+#[pyo3(signature = (prefix, deferred_index_name))]
+fn search_engine_index_name(prefix: Option<&str>, deferred_index_name: &str) -> String {
+    core::schema::search_engine_index_name(prefix, deferred_index_name)
+}
+
 /// Compute a migration's short ID (filename component) from its body and its
 /// position in the chain.
 #[pyfunction]
@@ -2974,6 +2982,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(validate_migration_chain, m)?)?;
     m.add_function(wrap_pyfunction!(compute_migration_id, m)?)?;
     m.add_function(wrap_pyfunction!(compute_migration_short_id, m)?)?;
+    m.add_function(wrap_pyfunction!(search_engine_index_name, m)?)?;
     m.add_function(wrap_pyfunction!(render_migration_file, m)?)?;
     m.add_function(wrap_pyfunction!(blank_migration_body, m)?)?;
 

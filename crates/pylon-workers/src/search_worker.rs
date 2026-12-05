@@ -156,6 +156,7 @@ pub struct SearchIndexWorker<C: SearchSink> {
     schema: core::schema::SchemaDescriptor,
     client: C,
     index_kind: &'static str,
+    index_prefix: Option<String>,
     fetch_sql: AsyncMutex<HashMap<(String, Option<String>), String>>,
 }
 
@@ -165,8 +166,16 @@ impl<C: SearchSink> SearchIndexWorker<C> {
             schema,
             client,
             index_kind,
+            index_prefix: None,
             fetch_sql: AsyncMutex::new(HashMap::new()),
         }
+    }
+
+    /// The database's `search_index_prefix`, which every index name this
+    /// worker writes to is put under.
+    pub fn with_index_prefix(mut self, prefix: Option<String>) -> Self {
+        self.index_prefix = prefix;
+        self
     }
 
     /// Mirrors `_ensure_fetch_sql` — lazily compiled and cached per
@@ -210,7 +219,10 @@ impl<C: SearchSink + 'static> BatchProcessor for SearchIndexWorker<C> {
         }
 
         for ((type_name, index_name), group_rows) in groups {
-            let search_index = deferred_index_name(&type_name, index_name.as_deref());
+            let search_index = core::schema::search_engine_index_name(
+                self.index_prefix.as_deref(),
+                &deferred_index_name(&type_name, index_name.as_deref()),
+            );
 
             // Deletes are handled first and separately: the object is gone
             // from Postgres, so the fetch below would return nothing for it
@@ -248,5 +260,73 @@ impl<C: SearchSink + 'static> BatchProcessor for SearchIndexWorker<C> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::index_worker::Operation;
+
+    #[derive(Default)]
+    struct RecordingSink {
+        deleted: Mutex<Vec<(String, String)>>,
+    }
+
+    impl SearchSink for RecordingSink {
+        async fn index_document(&self, _index: &str, _doc_id: &str, _fields: &HashMap<String, String>) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_document(&self, index: &str, doc_id: &str) -> Result<()> {
+            self.deleted
+                .lock()
+                .unwrap()
+                .push((index.to_string(), doc_id.to_string()));
+            Ok(())
+        }
+    }
+
+    fn delete_row(index_name: Option<&str>) -> ClaimedRow {
+        ClaimedRow {
+            id: [0; 16],
+            object_id: [7; 16],
+            type_name: "blog::Post".to_string(),
+            index_name: index_name.map(str::to_string),
+            operation: Operation::Delete,
+        }
+    }
+
+    async fn deleted_from(prefix: Option<&str>, index_name: Option<&str>) -> String {
+        let dsn =
+            std::env::var("PYLON_PGCON_TEST_DSN").expect("PYLON_PGCON_TEST_DSN must be set to run live-Postgres tests");
+        let listener = PgListener::connect(&dsn, |_| {}).await.unwrap();
+        let worker = SearchIndexWorker::new(
+            core::schema::SchemaDescriptor::default(),
+            RecordingSink::default(),
+            "test",
+        )
+        .with_index_prefix(prefix.map(str::to_string));
+        worker
+            .process_batch(&listener, &[delete_row(index_name)])
+            .await
+            .unwrap();
+        let deleted = worker.client.deleted.lock().unwrap();
+        assert_eq!(deleted.len(), 1);
+        deleted[0].0.clone()
+    }
+
+    #[tokio::test]
+    async fn a_prefixed_database_writes_to_its_own_index() {
+        assert_eq!(deleted_from(None, None).await, "blog__post");
+        assert_eq!(
+            deleted_from(Some("app_catalyst"), None).await,
+            "app_catalyst__blog__post"
+        );
+        assert_eq!(
+            deleted_from(Some("app_catalyst"), Some("Titles")).await,
+            "app_catalyst__blog__post__titles"
+        );
     }
 }

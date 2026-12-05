@@ -54,6 +54,7 @@ Either `dsn` or the discrete connection fields (`host`, `port`, `name`, `user`) 
 | `password_env` | string | no | — | Name of the env var holding the password. |
 | `pool_min_size` | integer | no | `2` | Minimum number of connections in the pool. Must be ≥ 1. |
 | `pool_max_size` | integer | no | `10` | Maximum number of connections in the pool. Must be ≥ `pool_min_size`. |
+| `search_index_prefix` | string | no | see below | Put in front of every search-engine index name this database's objects are indexed under. Lowercase letters, digits, `_` and `-` only; `""` means no prefix. |
 
 ¹ Required when `dsn` is not provided.
 
@@ -62,6 +63,8 @@ Either `dsn` or the discrete connection fields (`host`, `port`, `name`, `user`) 
 Named branches (e.g. `[database.feature_auth]`) are sparse overrides of `[database]` — only keys that differ need to be specified. The base `[database]` block is always the fallback. The active branch is selected via CLI flag or env var; the loader itself always uses the base block.
 
 Branch name format: `[a-z][a-z0-9_]*` — lowercase, no leading digits, underscores allowed.
+
+**Search index names.** A branch is usually a copy of the base database, with the same object IDs, so it can't share the base's indexes in a Meilisearch or OpenSearch both use: each would overwrite and delete the other's documents. A branch's indexes are therefore named after its database by default — `[database.feature_auth]` with `name = "mydb_feature_auth"` indexes `shop::Product` as `mydb_feature_auth__shop__product` — and `search_index_prefix` is never inherited from the base block. The base block has no prefix unless it sets one, so existing indexes keep their names. Set `search_index_prefix = ""` on a branch that has a search engine to itself, or set one on the base block when two deployments share a search engine. A new branch starts with empty indexes: run `pylon -d <branch> index rebuild` once to fill them.
 
 **Example:**
 
@@ -338,6 +341,7 @@ DatabaseConfig(
     password: str | None = None,
     pool_min_size: int = 2,
     pool_max_size: int = 10,
+    search_index_prefix: str | None = None,
 )
 ```
 
@@ -351,6 +355,7 @@ DatabaseConfig(
 | `password` | string | no | — | Database password. |
 | `pool_min_size` | integer | no | `2` | Minimum number of connections in the pool. Must be ≥ 1. |
 | `pool_max_size` | integer | no | `10` | Maximum number of connections in the pool. Must be ≥ `pool_min_size`. |
+| `search_index_prefix` | string | no | `None` | Put in front of every search-engine index name this database's objects are indexed under. `load_config` fills it in for a named connection — see [Branch configs](#branch-configs). |
 
 ¹ Required when `dsn` is not provided.
 
