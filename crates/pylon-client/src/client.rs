@@ -137,7 +137,8 @@ impl Builder {
                 pylon_cache::Cache::open(&path, max_size_mb).map_err(|e| Error::Cache(e.to_string()))?,
             )),
             Some(CacheSource::Shared(cache)) => Some(cache),
-        };
+        }
+        .map(|cache| crate::cache::ScopedCache::new(cache, &self.dsn));
         Ok(Client {
             dsn: Arc::new(self.dsn),
             max_pool_size: self.max_pool_size,
@@ -196,7 +197,7 @@ pub struct Client {
     /// `None` unless `Builder::cache` was called — read-through caching is
     /// opt-in. Shared across `with_globals`/`with_config` clones, same as
     /// `connected`. Opened eagerly by `Builder::build`, since it's local.
-    cache: Option<Arc<pylon_cache::Cache>>,
+    cache: Option<crate::cache::ScopedCache>,
 }
 
 impl Client {
@@ -311,7 +312,7 @@ impl Client {
     /// uses, rather than opening a second one (LMDB refuses a second
     /// `Env::open` on the same path within one process).
     pub fn cache_handle(&self) -> Option<Arc<pylon_cache::Cache>> {
-        self.cache.clone()
+        self.cache.as_ref().map(|scoped| scoped.cache.clone())
     }
 
     pub async fn query<R: Queryable, A: QueryArgs + ?Sized>(&self, pyql: &str, args: &A) -> Result<Vec<R>> {
@@ -325,7 +326,7 @@ impl Client {
             &schema,
             &self.config,
             &self.globals,
-            crate::cache::CacheAccess::read_write(self.cache.as_deref()),
+            crate::cache::CacheAccess::read_write(self.cache.as_ref()),
         )
         .await?;
         decode_rows(values)
@@ -342,7 +343,7 @@ impl Client {
             &schema,
             &self.config,
             &self.globals,
-            crate::cache::CacheAccess::read_write(self.cache.as_deref()),
+            crate::cache::CacheAccess::read_write(self.cache.as_ref()),
         )
         .await?;
         decode_optional_row(values)
@@ -359,7 +360,7 @@ impl Client {
             &schema,
             &self.config,
             &self.globals,
-            crate::cache::CacheAccess::read_write(self.cache.as_deref()),
+            crate::cache::CacheAccess::read_write(self.cache.as_ref()),
         )
         .await?;
         decode_row(values)
@@ -376,7 +377,7 @@ impl Client {
             &schema,
             &self.config,
             &self.globals,
-            crate::cache::CacheAccess::read_write(self.cache.as_deref()),
+            crate::cache::CacheAccess::read_write(self.cache.as_ref()),
         )
         .await
     }
@@ -420,7 +421,7 @@ impl Client {
             &schema,
             &self.config,
             &self.globals,
-            crate::cache::CacheAccess::read_write(self.cache.as_deref()),
+            crate::cache::CacheAccess::read_write(self.cache.as_ref()),
         )
         .await
     }
@@ -436,7 +437,7 @@ impl Client {
             &schema,
             &self.config,
             &self.globals,
-            crate::cache::CacheAccess::read_write(self.cache.as_deref()),
+            crate::cache::CacheAccess::read_write(self.cache.as_ref()),
         )
         .await
     }
@@ -452,7 +453,7 @@ impl Client {
             &schema,
             &self.config,
             &self.globals,
-            crate::cache::CacheAccess::read_write(self.cache.as_deref()),
+            crate::cache::CacheAccess::read_write(self.cache.as_ref()),
         )
         .await
     }

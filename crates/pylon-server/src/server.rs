@@ -108,7 +108,7 @@ async fn serve(
         Some(db) => crate::workers::spawn(&main_schema, &state.config, db, state.cache.clone(), worker_toggles),
         None => tokio::task::JoinSet::new(),
     };
-    let mut named_worker_handles = crate::workers::spawn_named(&state.config, worker_toggles);
+    let mut named_worker_handles = crate::workers::spawn_named(&state.config, state.cache.clone(), worker_toggles);
 
     // `--no-http`: skip binding a port entirely — just run the background
     // workers spawned above and block until Ctrl+C, for a pure worker

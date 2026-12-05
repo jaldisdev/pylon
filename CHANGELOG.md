@@ -54,6 +54,21 @@ from the same version number.
   it sets one, so existing indexes keep their names. A new clone's indexes
   start empty — `pylon -d <name> index rebuild` fills them.
 
+### Cache
+
+* The read-through cache keeps databases apart. Its keys and invalidation
+  tags named only the statement and the tables it read, so connections to
+  two databases sharing one cache directory — every connection in
+  `pylon-server` does — were served each other's results whenever they
+  ran the same query, as a clone and the database it was copied from do;
+  a write on either evicted both, and `pylon-server` listened for
+  invalidations on the base database only, so another process's write to
+  a named connection's database never evicted anything. Entries are now
+  scoped to the database name, and `pylon-server` runs an invalidation
+  worker for every connection. Every process sharing a cache directory
+  has to be upgraded together: an older one's entries aren't scoped, and
+  a newer worker can't evict them.
+
 ## 0.12.0 — 2026-11-27
 
 ### Migrations

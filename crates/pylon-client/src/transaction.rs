@@ -79,7 +79,7 @@ pub struct Transaction {
     pub(crate) globals: Arc<HashMap<String, DecodedValue>>,
     /// Held only to *evict* on a write — see `execute`. Never used to read
     /// or populate: rows read inside a transaction aren't committed yet.
-    pub(crate) cache: Option<Arc<pylon_cache::Cache>>,
+    pub(crate) cache: Option<crate::cache::ScopedCache>,
 }
 
 impl Transaction {
@@ -100,7 +100,7 @@ impl Transaction {
             &schema,
             &self.config,
             &self.globals,
-            crate::cache::CacheAccess::evict_only(self.cache.as_deref()),
+            crate::cache::CacheAccess::evict_only(self.cache.as_ref()),
         )
         .await?;
         decode_rows(values)
@@ -116,7 +116,7 @@ impl Transaction {
             &schema,
             &self.config,
             &self.globals,
-            crate::cache::CacheAccess::evict_only(self.cache.as_deref()),
+            crate::cache::CacheAccess::evict_only(self.cache.as_ref()),
         )
         .await?;
         decode_optional_row(values)
@@ -132,7 +132,7 @@ impl Transaction {
             &schema,
             &self.config,
             &self.globals,
-            crate::cache::CacheAccess::evict_only(self.cache.as_deref()),
+            crate::cache::CacheAccess::evict_only(self.cache.as_ref()),
         )
         .await?;
         decode_row(values)
@@ -151,7 +151,7 @@ impl Transaction {
             &schema,
             &self.config,
             &self.globals,
-            crate::cache::CacheAccess::evict_only(self.cache.as_deref()),
+            crate::cache::CacheAccess::evict_only(self.cache.as_ref()),
         )
         .await
     }
@@ -166,7 +166,7 @@ impl Transaction {
             &schema,
             &self.config,
             &self.globals,
-            crate::cache::CacheAccess::evict_only(self.cache.as_deref()),
+            crate::cache::CacheAccess::evict_only(self.cache.as_ref()),
         )
         .await
     }
@@ -181,7 +181,7 @@ impl Transaction {
             &schema,
             &self.config,
             &self.globals,
-            crate::cache::CacheAccess::evict_only(self.cache.as_deref()),
+            crate::cache::CacheAccess::evict_only(self.cache.as_ref()),
         )
         .await
     }
@@ -196,7 +196,7 @@ impl Transaction {
             &schema,
             &self.config,
             &self.globals,
-            crate::cache::CacheAccess::evict_only(self.cache.as_deref()),
+            crate::cache::CacheAccess::evict_only(self.cache.as_ref()),
         )
         .await
     }

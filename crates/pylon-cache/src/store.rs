@@ -71,6 +71,24 @@ pub fn cache_key(sql: &str, params: &[DecodedValue]) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// `name` — a key's hashed statement or an invalidation tag — scoped to one
+/// database.
+///
+/// One cache directory can be shared by connections to several databases:
+/// `pylon-server` hands every connection the same handle, and a clone holds
+/// the same tables, statements and object IDs as the database it was copied
+/// from. Unscoped, one database's results were served for the other's
+/// queries, and a write on either evicted both. Every key and tag goes
+/// through this, so readers, writers and invalidation workers agree.
+///
+/// Scoped by database name alone, not host and port: processes sharing a
+/// cache directory are on one machine, but routinely spell the same server
+/// differently (`localhost` on the host, a service name inside a
+/// container), and a mismatch there would silently stop invalidation.
+pub fn scoped(database: &str, name: &str) -> String {
+    format!("{database}\0{name}")
+}
+
 /// Snapshot of a cache's current size — see `Cache::stat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheStats {

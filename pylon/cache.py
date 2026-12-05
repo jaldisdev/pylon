@@ -87,7 +87,7 @@ def _is_disabled_for_sets(compiled: CompiledQuery, config: CacheConfig) -> bool:
     return False
 
 
-def _cache_key(compiled: CompiledQuery, params: list[Any], *, kind: str) -> str:
+def _cache_key(compiled: CompiledQuery, params: list[Any], *, kind: str, database: str) -> str:
     """*kind* namespaces the hash so different callers compiling the exact
     same PyQL text/params to different cached *value shapes* (a decoded row
     list for `query`/`query_single` vs. a raw JSON string for the
@@ -99,9 +99,30 @@ def _cache_key(compiled: CompiledQuery, params: list[Any], *, kind: str) -> str:
     copies the whole SQL text into a Python string and re-hashes it — twice
     per query, once for the lookup and once for the store.
     """
-    from pylon._core import cache_key
+    from pylon._core import cache_key, cache_scoped
 
-    return cache_key(f'{kind}\x00{compiled.shape_id}', list(params))
+    return cache_key(cache_scoped(database, f'{kind}\x00{compiled.shape_id}'), list(params))
+
+
+def _scoped_tags(compiled: CompiledQuery, database: str) -> list[str]:
+    """*compiled*'s tags, scoped to *database* — the form the invalidation
+    worker listening on that database evicts."""
+    from pylon._core import cache_scoped
+
+    return [cache_scoped(database, tag) for tag in compiled.tags]
+
+
+def database_of(dsn: str) -> str:
+    """The name a client connected through *dsn* scopes its cache entries to.
+
+    One cache directory can be shared by connections to several databases,
+    and a clone holds the same statements and tables as the database it was
+    copied from — unscoped, each was served the other's results. Read with
+    the same parser as the invalidation worker, so both agree.
+    """
+    from pylon._core import dsn_database_name
+
+    return dsn_database_name(dsn) or ''
 
 
 def _is_cacheable(compiled: CompiledQuery, config: CacheConfig) -> bool:
@@ -120,7 +141,7 @@ def _is_cacheable(compiled: CompiledQuery, config: CacheConfig) -> bool:
     return not _is_disabled_for_sets(compiled, config)
 
 
-def get(compiled: CompiledQuery, params: list[Any], config: CacheConfig) -> list[Any] | None:
+def get(compiled: CompiledQuery, params: list[Any], config: CacheConfig, *, database: str) -> list[Any] | None:
     """Returns the cached rows, ready to pass straight to
     `pylon.query.deserialize` exactly like a live query result — or ``None``
     on a cache miss or when caching is disabled (globally, for a mutating
@@ -129,11 +150,11 @@ def get(compiled: CompiledQuery, params: list[Any], config: CacheConfig) -> list
         return None
     from pylon._core import cache_get
 
-    key = _cache_key(compiled, params, kind='rows')
+    key = _cache_key(compiled, params, kind='rows', database=database)
     return cache_get(key)
 
 
-def put(compiled: CompiledQuery, params: list[Any], rows: list[Any], config: CacheConfig) -> None:
+def put(compiled: CompiledQuery, params: list[Any], rows: list[Any], config: CacheConfig, *, database: str) -> None:
     """Caches *rows* under a key derived from *compiled* + *params*, tagged
     with ``compiled.tags`` for later invalidation. No-op if caching is
     disabled or the query has no tags to key eviction on."""
@@ -141,11 +162,13 @@ def put(compiled: CompiledQuery, params: list[Any], rows: list[Any], config: Cac
         return
     from pylon._core import cache_put
 
-    key = _cache_key(compiled, params, kind='rows')
-    cache_put(key, list(compiled.tags), rows)
+    key = _cache_key(compiled, params, kind='rows', database=database)
+    cache_put(key, _scoped_tags(compiled, database), rows)
 
 
-def get_json(compiled: CompiledQuery, params: list[Any], config: CacheConfig, *, kind: str) -> tuple[bool, str | None]:
+def get_json(
+    compiled: CompiledQuery, params: list[Any], config: CacheConfig, *, kind: str, database: str
+) -> tuple[bool, str | None]:
     """Returns ``(hit, value)`` for the JSON-string-returning query methods
     (`query_json`/`query_single_json`). ``hit`` distinguishes a genuine
     cache hit from a miss independently of ``value``, since
@@ -157,14 +180,16 @@ def get_json(compiled: CompiledQuery, params: list[Any], config: CacheConfig, *,
         return False, None
     from pylon._core import cache_get
 
-    key = _cache_key(compiled, params, kind=kind)
+    key = _cache_key(compiled, params, kind=kind, database=database)
     rows = cache_get(key)
     if rows is None:
         return False, None
     return True, (rows[0] if rows else None)
 
 
-def put_json(compiled: CompiledQuery, params: list[Any], value: str | None, config: CacheConfig, *, kind: str) -> None:
+def put_json(
+    compiled: CompiledQuery, params: list[Any], value: str | None, config: CacheConfig, *, kind: str, database: str
+) -> None:
     """Counterpart to `get_json` — stores *value* (or nothing, for a
     legitimately-empty `query_single_json` result) under a key namespaced
     by *kind*. No-op if caching is disabled or the query has no tags."""
@@ -172,11 +197,11 @@ def put_json(compiled: CompiledQuery, params: list[Any], value: str | None, conf
         return
     from pylon._core import cache_put
 
-    key = _cache_key(compiled, params, kind=kind)
-    cache_put(key, list(compiled.tags), [value] if value is not None else [])
+    key = _cache_key(compiled, params, kind=kind, database=database)
+    cache_put(key, _scoped_tags(compiled, database), [value] if value is not None else [])
 
 
-def invalidate_for(compiled: CompiledQuery) -> None:
+def invalidate_for(compiled: CompiledQuery, *, database: str) -> None:
     """Evict this process's cached entries for the tables *compiled* writes to.
 
     Cross-process invalidation runs over `NOTIFY pylon_cache_invalidate` and
@@ -194,7 +219,7 @@ def invalidate_for(compiled: CompiledQuery) -> None:
         return
     from pylon._core import cache_invalidate
 
-    cache_invalidate(list(compiled.tags))
+    cache_invalidate(_scoped_tags(compiled, database))
 
 
 def stat() -> dict[str, int] | None:

@@ -801,6 +801,18 @@ impl PgTransaction {
 /// rest of the stack assumes. Sent as startup-packet options rather than a
 /// `SET` after connecting, so a pooled connection cannot be handed out
 /// before they apply.
+/// The database a DSN connects to — what Postgres itself falls back to when
+/// none is named, which is the user's own name. Accepts the `pylon://`
+/// scheme config files use. `None` for a DSN that does not parse.
+pub fn database_name(dsn: &str) -> Option<String> {
+    let dsn = match dsn.strip_prefix("pylon://") {
+        Some(rest) => format!("postgresql://{rest}"),
+        None => dsn.to_string(),
+    };
+    let config: tokio_postgres::Config = dsn.parse().ok()?;
+    config.get_dbname().or(config.get_user()).map(str::to_string)
+}
+
 fn session_config(dsn: &str) -> Result<tokio_postgres::Config> {
     let mut config: tokio_postgres::Config = dsn.parse()?;
     let pinned = "-c timezone=UTC -c intervalstyle=iso_8601";
@@ -857,6 +869,19 @@ fn decode_row_named(row: &tokio_postgres::Row, ext: &ExtensionOids) -> Result<De
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_name_reads_every_dsn_form() {
+        assert_eq!(
+            database_name("postgresql://u:p@h:5432/app?sslmode=require").as_deref(),
+            Some("app")
+        );
+        assert_eq!(database_name("pylon://u:p@h/app_clone").as_deref(), Some("app_clone"));
+        assert_eq!(database_name("host=h user=u dbname=app").as_deref(), Some("app"));
+        // Postgres falls back to the user's name, and so does this.
+        assert_eq!(database_name("postgresql://alice@h").as_deref(), Some("alice"));
+        assert_eq!(database_name("not a dsn ://"), None);
+    }
 
     /// Real Postgres required — `PYLON_PGCON_TEST_DSN` must be set (no
     /// hardcoded fallback; point it at a disposable database, never a real

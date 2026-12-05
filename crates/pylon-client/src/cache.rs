@@ -27,6 +27,8 @@
 //! A client's own writes evict their tags (`invalidate_for`); cross-process
 //! invalidation is still `NOTIFY`-driven and needs a listener.
 
+use std::sync::Arc;
+
 use pylon_core::query::CompiledQuery;
 use pylon_value::DecodedValue;
 
@@ -45,13 +47,49 @@ fn map_err<E: std::fmt::Display>(e: E) -> Error {
 /// result forever.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct CacheAccess<'a> {
-    cache: Option<&'a pylon_cache::Cache>,
+    cache: Option<&'a ScopedCache>,
     read_through: bool,
+}
+
+/// The cache handle a client reads and writes through, with the database
+/// every key and tag it uses is scoped to (`pylon_cache::scoped`).
+#[derive(Clone)]
+pub(crate) struct ScopedCache {
+    pub(crate) cache: Arc<pylon_cache::Cache>,
+    database: Arc<str>,
+}
+
+impl ScopedCache {
+    pub(crate) fn new(cache: Arc<pylon_cache::Cache>, dsn: &str) -> Self {
+        // A DSN that doesn't parse never connects, so nothing is ever
+        // cached under the empty name.
+        let database = pylon_pgcon::database_name(dsn).unwrap_or_default();
+        Self {
+            cache,
+            database: database.into(),
+        }
+    }
+
+    fn key(&self, kind: &str, sql: &str, params: &[DecodedValue]) -> Result<String> {
+        cache_key(&self.database, kind, sql, params)
+    }
+
+    fn tags(&self, tags: &[String]) -> Vec<String> {
+        tags.iter().map(|t| pylon_cache::scoped(&self.database, t)).collect()
+    }
+}
+
+impl std::ops::Deref for ScopedCache {
+    type Target = pylon_cache::Cache;
+
+    fn deref(&self) -> &pylon_cache::Cache {
+        &self.cache
+    }
 }
 
 impl<'a> CacheAccess<'a> {
     /// Outside a transaction: results may be both served and stored.
-    pub(crate) fn read_write(cache: Option<&'a pylon_cache::Cache>) -> Self {
+    pub(crate) fn read_write(cache: Option<&'a ScopedCache>) -> Self {
         Self {
             cache,
             read_through: true,
@@ -59,14 +97,14 @@ impl<'a> CacheAccess<'a> {
     }
 
     /// Inside a transaction: writes evict, but nothing is served or stored.
-    pub(crate) fn evict_only(cache: Option<&'a pylon_cache::Cache>) -> Self {
+    pub(crate) fn evict_only(cache: Option<&'a ScopedCache>) -> Self {
         Self {
             cache,
             read_through: false,
         }
     }
 
-    fn readable(&self) -> Option<&'a pylon_cache::Cache> {
+    fn readable(&self) -> Option<&'a ScopedCache> {
         if self.read_through { self.cache } else { None }
     }
 }
@@ -76,8 +114,8 @@ impl<'a> CacheAccess<'a> {
 /// `"json_single"`, a raw JSON string) never collide on the same
 /// underlying SQL+params — mirrors `pylon/cache.py::_cache_key`'s
 /// `f"{kind}\x00{compiled.sql}"` prefix.
-fn cache_key(kind: &str, sql: &str, params: &[DecodedValue]) -> Result<String> {
-    pylon_cache::cache_key(&format!("{kind}\0{sql}"), params).map_err(map_err)
+fn cache_key(database: &str, kind: &str, sql: &str, params: &[DecodedValue]) -> Result<String> {
+    pylon_cache::cache_key(&pylon_cache::scoped(database, &format!("{kind}\0{sql}")), params).map_err(map_err)
 }
 
 /// Whether a query's result may be served from, or written to, the cache.
@@ -111,7 +149,7 @@ pub(crate) fn invalidate_for(access: CacheAccess<'_>, compiled: &CompiledQuery) 
     if !compiled.mutates || compiled.tags.is_empty() {
         return Ok(());
     }
-    cache.invalidate(&compiled.tags).map_err(map_err)
+    cache.invalidate(&cache.tags(&compiled.tags)).map_err(map_err)
 }
 
 /// Returns cached rows for `compiled`+`params`, or `None` on a cache miss.
@@ -126,7 +164,7 @@ pub(crate) fn get_rows(
     if !is_cacheable(compiled) {
         return Ok(None);
     }
-    let key = cache_key("rows", &compiled.sql, params)?;
+    let key = cache.key("rows", &compiled.sql, params)?;
     Ok(cache.get(&key).map_err(map_err)?.map(|entry| entry.rows))
 }
 
@@ -144,8 +182,10 @@ pub(crate) fn put_rows(
     if !is_cacheable(compiled) {
         return Ok(());
     }
-    let key = cache_key("rows", &compiled.sql, params)?;
-    cache.put(&key, rows.to_vec(), compiled.tags.clone()).map_err(map_err)
+    let key = cache.key("rows", &compiled.sql, params)?;
+    cache
+        .put(&key, rows.to_vec(), cache.tags(&compiled.tags))
+        .map_err(map_err)
 }
 
 /// Returns `Some(value)` on a cache hit (`value` is `None` for a
@@ -164,7 +204,7 @@ pub(crate) fn get_json(
     if !is_cacheable(compiled) {
         return Ok(None);
     }
-    let key = cache_key(kind, &compiled.sql, params)?;
+    let key = cache.key(kind, &compiled.sql, params)?;
     let Some(entry) = cache.get(&key).map_err(map_err)? else {
         return Ok(None);
     };
@@ -188,11 +228,11 @@ pub(crate) fn put_json(
     if !is_cacheable(compiled) {
         return Ok(());
     }
-    let key = cache_key(kind, &compiled.sql, params)?;
+    let key = cache.key(kind, &compiled.sql, params)?;
     let rows = value
         .map(|v| vec![DecodedValue::Str(v.to_string())])
         .unwrap_or_default();
-    cache.put(&key, rows, compiled.tags.clone()).map_err(map_err)
+    cache.put(&key, rows, cache.tags(&compiled.tags)).map_err(map_err)
 }
 
 #[cfg(test)]
@@ -200,14 +240,36 @@ mod tests {
     use super::*;
 
     /// Read-write access, as `Client` uses outside a transaction.
-    fn rw(cache: &pylon_cache::Cache) -> CacheAccess<'_> {
+    fn rw(cache: &ScopedCache) -> CacheAccess<'_> {
         CacheAccess::read_write(Some(cache))
     }
 
-    fn open_temp() -> (tempfile::TempDir, pylon_cache::Cache) {
+    fn open_temp() -> (tempfile::TempDir, ScopedCache) {
         let dir = tempfile::tempdir().unwrap();
-        let cache = pylon_cache::Cache::open(dir.path(), 10).unwrap();
-        (dir, cache)
+        let cache = Arc::new(pylon_cache::Cache::open(dir.path(), 10).unwrap());
+        (dir, ScopedCache::new(cache, "postgresql://u@h/app"))
+    }
+
+    /// A clone holds the same statements and tags as the database it was
+    /// copied from; sharing one cache, each used to be served the other's
+    /// results, and a write on either evicted both.
+    #[test]
+    fn databases_sharing_a_cache_keep_apart() {
+        let (_dir, base) = open_temp();
+        let clone = ScopedCache::new(base.cache.clone(), "pylon://u@h/app_clone");
+        let read = compiled_with_tags("select person", &["public.person"]);
+        put_rows(rw(&base), &read, &[], &[DecodedValue::Str("base".into())]).unwrap();
+
+        assert_eq!(get_rows(rw(&clone), &read, &[]).unwrap(), None);
+        put_rows(rw(&clone), &read, &[], &[DecodedValue::Str("clone".into())]).unwrap();
+        assert_eq!(
+            get_rows(rw(&base), &read, &[]).unwrap(),
+            Some(vec![DecodedValue::Str("base".into())])
+        );
+
+        invalidate_for(rw(&clone), &compiled("update person", &["public.person"], true)).unwrap();
+        assert_eq!(get_rows(rw(&clone), &read, &[]).unwrap(), None);
+        assert!(get_rows(rw(&base), &read, &[]).unwrap().is_some());
     }
 
     fn compiled_with_tags(sql: &str, tags: &[&str]) -> CompiledQuery {

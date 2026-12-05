@@ -131,6 +131,20 @@ fn cache_key(sql: &str, params: Vec<Bound<'_, PyAny>>) -> PyResult<String> {
     cache_key_impl(sql, &params).map_err(cache_err)
 }
 
+/// A cache key's statement or a tag, scoped to one database — the same
+/// `pylon_cache::scoped` the Rust client and invalidation worker use.
+#[pyfunction]
+fn cache_scoped(database: &str, name: &str) -> String {
+    pylon_cache::scoped(database, name)
+}
+
+/// The database a DSN connects to, read the way the invalidation worker
+/// reads it, so both scope the cache to the same name.
+#[pyfunction]
+fn dsn_database_name(dsn: &str) -> Option<String> {
+    pylon_pgcon::database_name(dsn)
+}
+
 /// Current cache size — `{"entry_count": int, "used_bytes": int}` — for the
 /// `pylon cache status` CLI command.
 #[pyfunction]
@@ -162,6 +176,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cache_put, m)?)?;
     m.add_function(wrap_pyfunction!(cache_invalidate, m)?)?;
     m.add_function(wrap_pyfunction!(cache_key, m)?)?;
+    m.add_function(wrap_pyfunction!(cache_scoped, m)?)?;
+    m.add_function(wrap_pyfunction!(dsn_database_name, m)?)?;
     m.add_function(wrap_pyfunction!(cache_stat, m)?)?;
     m.add_function(wrap_pyfunction!(cache_clear, m)?)?;
     Ok(())

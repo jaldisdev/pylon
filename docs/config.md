@@ -218,6 +218,8 @@ port = 8080
 | `max_size_mb` | integer | no | `1024` | LMDB map size cap, in MB. |
 | `path` | string | no | `.pylon/cache` | Directory the LMDB environment lives in. |
 
+Every entry is scoped to the database it was read from, by database name. Connections to several databases can share one cache directory — `pylon-server` gives all its connections one handle — and a branch that is a copy of another database runs the same queries against the same tables, so unscoped they would be served each other's results. The name is the one in the connection's `name` or DSN (Postgres's default, the user name, when neither gives one); host and port are left out on purpose, since processes sharing a cache are on one machine but often spell the server differently (`localhost` on the host, a service name in a container). Two different servers holding a database of the same name must not share a cache directory. Every process sharing a directory has to run the same Pylon version: an older one's entries are not scoped, so a newer invalidation worker can't evict them.
+
 ### `[cache.sets.<Name>]`
 
 Per-set override, keyed by short Pylon type name (e.g. `[cache.sets.Order]`) — lets one type opt out of caching individually (e.g. if its invalidation write-throughput becomes a bottleneck) without disabling the cache globally.

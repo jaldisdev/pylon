@@ -30,6 +30,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from pylon import cache
 from pylon.config import CacheConfig, CacheSetConfig
 
+DB = 'app'
+
 
 def compiled(sql: str = 'select 1', tags: list[str] | None = None, mutates: bool = False) -> SimpleNamespace:
     # `shape_id` stands in for what the real `CompiledQuery` computes once at
@@ -73,14 +75,14 @@ class TestGetPutRoundTrip:
         cache.init(config)
         q = compiled(tags=['public.person'])
 
-        assert cache.get(q, [1], config) is None
+        assert cache.get(q, [1], config, database=DB) is None
 
         records = [(1, 'alice')]
-        cache.put(q, [1], records, config)
+        cache.put(q, [1], records, config, database=DB)
 
         # `cache.get` returns a RowSet — rows still in their undecoded form,
         # ready to hand to `hydrate` without building Python objects first.
-        hit = cache.get(q, [1], config)
+        hit = cache.get(q, [1], config, database=DB)
         assert hit.to_list() == [(1, 'alice')]
 
     def test_different_params_are_different_keys(self, tmp_path):
@@ -88,40 +90,40 @@ class TestGetPutRoundTrip:
         cache.init(config)
         q = compiled(tags=['public.person'])
 
-        cache.put(q, [1], ['one'], config)
-        cache.put(q, [2], ['two'], config)
+        cache.put(q, [1], ['one'], config, database=DB)
+        cache.put(q, [2], ['two'], config, database=DB)
 
-        assert cache.get(q, [1], config).to_list() == ['one']
-        assert cache.get(q, [2], config).to_list() == ['two']
+        assert cache.get(q, [1], config, database=DB).to_list() == ['one']
+        assert cache.get(q, [2], config, database=DB).to_list() == ['two']
 
     def test_put_with_no_tags_is_a_noop(self, tmp_path):
         config = CacheConfig(enabled=True, path=tmp_path / 'cache')
         cache.init(config)
         q = compiled(tags=[])
 
-        cache.put(q, [1], ['x'], config)
-        assert cache.get(q, [1], config) is None
+        cache.put(q, [1], ['x'], config, database=DB)
+        assert cache.get(q, [1], config, database=DB) is None
 
     def test_get_returns_none_when_globally_disabled(self, tmp_path):
         config = CacheConfig(enabled=True, path=tmp_path / 'cache')
         cache.init(config)
         q = compiled(tags=['public.person'])
-        cache.put(q, [1], ['x'], config)
+        cache.put(q, [1], ['x'], config, database=DB)
 
         disabled_config = CacheConfig(enabled=False, path=config.path)
-        assert cache.get(q, [1], disabled_config) is None
+        assert cache.get(q, [1], disabled_config, database=DB) is None
 
     def test_invalidate_via_worker_evicts_entry(self, tmp_path):
         config = CacheConfig(enabled=True, path=tmp_path / 'cache')
         cache.init(config)
         q = compiled(tags=['public.person'])
-        cache.put(q, [1], ['x'], config)
-        assert cache.get(q, [1], config) is not None
+        cache.put(q, [1], ['x'], config, database=DB)
+        assert cache.get(q, [1], config, database=DB) is not None
 
-        from pylon._core import cache_invalidate
+        from pylon._core import cache_invalidate, cache_scoped
 
-        cache_invalidate(['public.person'])
-        assert cache.get(q, [1], config) is None
+        cache_invalidate([cache_scoped(DB, 'public.person')])
+        assert cache.get(q, [1], config, database=DB) is None
 
 
 class TestJsonCache:
@@ -130,13 +132,13 @@ class TestJsonCache:
         cache.init(config)
         q = compiled(tags=['public.person'])
 
-        hit, value = cache.get_json(q, [1], config, kind='json_all')
+        hit, value = cache.get_json(q, [1], config, kind='json_all', database=DB)
         assert hit is False
         assert value is None
 
-        cache.put_json(q, [1], '[{"name": "alice"}]', config, kind='json_all')
+        cache.put_json(q, [1], '[{"name": "alice"}]', config, kind='json_all', database=DB)
 
-        hit, value = cache.get_json(q, [1], config, kind='json_all')
+        hit, value = cache.get_json(q, [1], config, kind='json_all', database=DB)
         assert hit is True
         assert value == '[{"name": "alice"}]'
 
@@ -145,9 +147,9 @@ class TestJsonCache:
         cache.init(config)
         q = compiled(tags=['public.person'])
 
-        cache.put_json(q, [1], None, config, kind='json_single')
+        cache.put_json(q, [1], None, config, kind='json_single', database=DB)
 
-        hit, value = cache.get_json(q, [1], config, kind='json_single')
+        hit, value = cache.get_json(q, [1], config, kind='json_single', database=DB)
         assert hit is True
         assert value is None
 
@@ -159,11 +161,11 @@ class TestJsonCache:
         cache.init(config)
         q = compiled(tags=['public.person'])
 
-        cache.put_json(q, [1], '[{"name": "alice"}]', config, kind='json_all')
-        cache.put_json(q, [1], '{"name": "alice"}', config, kind='json_single')
+        cache.put_json(q, [1], '[{"name": "alice"}]', config, kind='json_all', database=DB)
+        cache.put_json(q, [1], '{"name": "alice"}', config, kind='json_single', database=DB)
 
-        _, all_value = cache.get_json(q, [1], config, kind='json_all')
-        _, single_value = cache.get_json(q, [1], config, kind='json_single')
+        _, all_value = cache.get_json(q, [1], config, kind='json_all', database=DB)
+        _, single_value = cache.get_json(q, [1], config, kind='json_single', database=DB)
         assert all_value == '[{"name": "alice"}]'
         assert single_value == '{"name": "alice"}'
 
@@ -175,11 +177,11 @@ class TestJsonCache:
         cache.init(config)
         q = compiled(tags=['public.person'])
 
-        cache.put(q, [1], ['row-value'], config)
-        cache.put_json(q, [1], '"json-value"', config, kind='json_all')
+        cache.put(q, [1], ['row-value'], config, database=DB)
+        cache.put_json(q, [1], '"json-value"', config, kind='json_all', database=DB)
 
-        assert cache.get(q, [1], config).to_list() == ['row-value']
-        hit, value = cache.get_json(q, [1], config, kind='json_all')
+        assert cache.get(q, [1], config, database=DB).to_list() == ['row-value']
+        hit, value = cache.get_json(q, [1], config, kind='json_all', database=DB)
         assert hit is True
         assert value == '"json-value"'
 
@@ -188,8 +190,8 @@ class TestJsonCache:
         cache.init(config)
         q = compiled(tags=[])
 
-        cache.put_json(q, [1], '"x"', config, kind='json_all')
-        hit, _ = cache.get_json(q, [1], config, kind='json_all')
+        cache.put_json(q, [1], '"x"', config, kind='json_all', database=DB)
+        hit, _ = cache.get_json(q, [1], config, kind='json_all', database=DB)
         assert hit is False
 
 
@@ -209,22 +211,22 @@ class TestStatAndClear:
 
         assert cache.stat()['entry_count'] == 0
 
-        cache.put(q, [1], ['x'], config)
-        cache.put(q, [2], ['y'], config)
+        cache.put(q, [1], ['x'], config, database=DB)
+        cache.put(q, [2], ['y'], config, database=DB)
         assert cache.stat()['entry_count'] == 2
 
     def test_clear_evicts_everything(self, tmp_path):
         config = CacheConfig(enabled=True, path=tmp_path / 'cache')
         cache.init(config)
         q = compiled(tags=['public.person'])
-        cache.put(q, [1], ['x'], config)
-        cache.put(q, [2], ['y'], config)
+        cache.put(q, [1], ['x'], config, database=DB)
+        cache.put(q, [2], ['y'], config, database=DB)
 
         cache.clear()
 
         assert cache.stat()['entry_count'] == 0
-        assert cache.get(q, [1], config) is None
-        assert cache.get(q, [2], config) is None
+        assert cache.get(q, [1], config, database=DB) is None
+        assert cache.get(q, [2], config, database=DB) is None
 
 
 class TestSetOverrides:
@@ -265,8 +267,8 @@ class TestSetOverrides:
         cache.init(config)
         q = compiled(tags=['public.Order'])
 
-        cache.put(q, [1], ['x'], config)
-        assert cache.get(q, [1], config) is None
+        cache.put(q, [1], ['x'], config, database=DB)
+        assert cache.get(q, [1], config, database=DB) is None
 
 
 class TestMutatingQueries:
@@ -287,47 +289,80 @@ class TestMutatingQueries:
     def test_a_mutating_query_is_never_stored(self, tmp_path):
         config = self._config(tmp_path)
         q = compiled(sql='insert ...', tags=['public.person'], mutates=True)
-        cache.put(q, [1], ['x'], config)
-        assert cache.get(q, [1], config) is None
+        cache.put(q, [1], ['x'], config, database=DB)
+        assert cache.get(q, [1], config, database=DB) is None
 
     def test_a_mutating_query_is_never_served(self, tmp_path):
         # Even an entry written before this rule existed must not be served.
         config = self._config(tmp_path)
         readonly = compiled(sql='shared', tags=['public.person'])
-        cache.put(readonly, [1], ['stale'], config)
-        assert cache.get(readonly, [1], config) is not None
+        cache.put(readonly, [1], ['stale'], config, database=DB)
+        assert cache.get(readonly, [1], config, database=DB) is not None
 
         mutating = compiled(sql='shared', tags=['public.person'], mutates=True)
-        assert cache.get(mutating, [1], config) is None
+        assert cache.get(mutating, [1], config, database=DB) is None
 
     def test_json_paths_are_guarded_too(self, tmp_path):
         config = self._config(tmp_path)
         q = compiled(sql='insert ...', tags=['public.person'], mutates=True)
-        cache.put_json(q, [1], '{"a":1}', config, kind='json_all')
-        assert cache.get_json(q, [1], config, kind='json_all') == (False, None)
+        cache.put_json(q, [1], '{"a":1}', config, kind='json_all', database=DB)
+        assert cache.get_json(q, [1], config, kind='json_all', database=DB) == (False, None)
 
     def test_a_write_evicts_the_tables_it_touches(self, tmp_path):
         config = self._config(tmp_path)
         read = compiled(sql='select ...', tags=['public.person'])
-        cache.put(read, [1], ['before'], config)
-        assert cache.get(read, [1], config) is not None
+        cache.put(read, [1], ['before'], config, database=DB)
+        assert cache.get(read, [1], config, database=DB) is not None
 
         write = compiled(sql='update ...', tags=['public.person'], mutates=True)
-        cache.invalidate_for(write)
-        assert cache.get(read, [1], config) is None
+        cache.invalidate_for(write, database=DB)
+        assert cache.get(read, [1], config, database=DB) is None
 
     def test_a_write_leaves_unrelated_tables_alone(self, tmp_path):
         config = self._config(tmp_path)
         other = compiled(sql='select ...', tags=['public.company'])
-        cache.put(other, [1], ['keep'], config)
+        cache.put(other, [1], ['keep'], config, database=DB)
 
         write = compiled(sql='update ...', tags=['public.person'], mutates=True)
-        cache.invalidate_for(write)
-        assert cache.get(other, [1], config) is not None
+        cache.invalidate_for(write, database=DB)
+        assert cache.get(other, [1], config, database=DB) is not None
 
     def test_a_read_does_not_evict(self, tmp_path):
         config = self._config(tmp_path)
         read = compiled(sql='select ...', tags=['public.person'])
-        cache.put(read, [1], ['keep'], config)
-        cache.invalidate_for(read)
-        assert cache.get(read, [1], config) is not None
+        cache.put(read, [1], ['keep'], config, database=DB)
+        cache.invalidate_for(read, database=DB)
+        assert cache.get(read, [1], config, database=DB) is not None
+
+
+class TestDatabases:
+    """One cache directory shared by connections to several databases — a
+    clone holds the same statements and tables as the database it was
+    copied from, and each used to be served the other's results."""
+
+    def test_a_clone_is_not_served_the_base_databases_results(self, tmp_path):
+        config = CacheConfig(enabled=True, path=tmp_path)
+        cache.init(config)
+        q = compiled('select person', tags=['public.person'])
+        cache.put(q, [1], ['base'], config, database='app')
+
+        assert cache.get(q, [1], config, database='app_clone') is None
+        cache.put(q, [1], ['clone'], config, database='app_clone')
+        assert cache.get(q, [1], config, database='app').to_list() == ['base']
+
+    def test_a_write_evicts_only_its_own_databases_entries(self, tmp_path):
+        config = CacheConfig(enabled=True, path=tmp_path)
+        cache.init(config)
+        read = compiled('select person', tags=['public.person'])
+        cache.put(read, [1], ['base'], config, database='app')
+        cache.put(read, [1], ['clone'], config, database='app_clone')
+
+        cache.invalidate_for(compiled('update person', ['public.person'], mutates=True), database='app_clone')
+
+        assert cache.get(read, [1], config, database='app_clone') is None
+        assert cache.get(read, [1], config, database='app') is not None
+
+    def test_the_database_is_read_from_every_dsn_form(self):
+        assert cache.database_of('postgresql://u:p@h:5432/app?sslmode=require') == 'app'
+        assert cache.database_of('pylon://u@h/app_clone') == 'app_clone'
+        assert cache.database_of('host=h user=u dbname=app') == 'app'

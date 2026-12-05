@@ -944,6 +944,15 @@ class TestWithGlobals:
         assert tx._globals == {'default::a': 1}
         assert tx._config_options == {'opt': True}
 
+    def test_a_transactions_writes_evict_only_its_own_databases_entries(self):
+        from pylon.client import AsyncTransaction
+
+        tx = AsyncTransaction(MagicMock(), cache_database='app_clone')
+        compiled = MagicMock()
+        with patch('pylon.cache.invalidate_for') as invalidate_for:
+            tx._evict(compiled)
+        invalidate_for.assert_called_once_with(compiled, database='app_clone')
+
     def test_a_write_hands_its_triggers_the_globals(self):
         import json
         import uuid
@@ -1151,7 +1160,7 @@ class TestRetryingTransaction:
             call_count = 0
 
             class FakeTx:
-                def __init__(self, pgcon_tx, globals_=None, config_options=None):
+                def __init__(self, pgcon_tx, globals_=None, config_options=None, cache_database=''):
                     self._tx = pgcon_tx
 
                 async def __aenter__(self):

@@ -76,8 +76,11 @@ impl CacheInvalidationWorker {
     /// unlike across processes (which is what `connect` is for).
     pub async fn connect_with_cache(dsn: &str, cache: Arc<Cache>) -> Result<Self> {
         let cache_for_listener = cache.clone();
+        // The payload names a table of the database this listens on, and
+        // only that database's entries may go (`pylon_cache::scoped`).
+        let database = pylon_pgcon::database_name(dsn).unwrap_or_default();
         let listener = PgListener::connect(dsn, move |n| {
-            match cache_for_listener.invalidate(&[n.payload().to_string()]) {
+            match cache_for_listener.invalidate(&[pylon_cache::scoped(&database, n.payload())]) {
                 Ok(()) => crate::metrics::CACHE_INVALIDATIONS
                     .with_label_values(&["success"])
                     .inc(),
@@ -147,9 +150,23 @@ mod tests {
         // LMDB refuses a second `Env::open` on the same path within one
         // process, so this is the only handle a test can safely use once
         // the worker is alive (see `CacheInvalidationWorker::cache`).
+        let database = pylon_pgcon::database_name(&test_dsn()).unwrap();
         worker
             .cache()
-            .put("k1", vec![pylon_value::DecodedValue::I64(1)], vec![tag.clone()])
+            .put(
+                "k1",
+                vec![pylon_value::DecodedValue::I64(1)],
+                vec![pylon_cache::scoped(&database, &tag)],
+            )
+            .unwrap();
+        // The same table in another database sharing this cache.
+        worker
+            .cache()
+            .put(
+                "k2",
+                vec![pylon_value::DecodedValue::I64(2)],
+                vec![pylon_cache::scoped("some_other_database", &tag)],
+            )
             .unwrap();
         assert!(worker.cache().get("k1").unwrap().is_some());
 
@@ -171,6 +188,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(evicted, "entry tagged {tag:?} should have been evicted");
+        assert!(
+            worker.cache().get("k2").unwrap().is_some(),
+            "another database's entry for the same table must survive"
+        );
     }
 
     #[tokio::test]

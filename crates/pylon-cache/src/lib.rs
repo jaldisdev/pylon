@@ -20,4 +20,4 @@
 pub mod store;
 
 pub use pylon_value::{CachedEntry, DecodedValue};
-pub use store::{Cache, CacheStats, cache_key};
+pub use store::{Cache, CacheStats, cache_key, scoped};

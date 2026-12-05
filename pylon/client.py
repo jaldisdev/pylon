@@ -21,13 +21,14 @@ from __future__ import annotations
 
 import asyncio
 import enum
+import functools
 import json
 import re
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
-from pylon.config import Config
+from pylon.config import Config, DatabaseConfig
 from pylon.exceptions import (
     ClientConnectionClosedError,
     InterfaceError,
@@ -73,8 +74,10 @@ class AsyncTransaction:
         tx: PgconTransaction,
         globals_: dict[str, Any] | None = None,
         config_options: dict[str, Any] | None = None,
+        cache_database: str = '',
     ) -> None:
         self._tx = tx
+        self._cache_database = cache_database
         self._retry_exc: Exception | None = None
         # The client's own: a transaction sees the globals it was opened with.
         self._globals: dict[str, Any] = globals_ or {}
@@ -112,8 +115,7 @@ class AsyncTransaction:
     # Query helpers — identical signatures to Client
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _evict(compiled: Any) -> None:
+    def _evict(self, compiled: Any) -> None:
         """Drop cache entries a write invalidated.
 
         Applies to *every* method, not just `execute`: `query("insert ...")`
@@ -128,7 +130,7 @@ class AsyncTransaction:
         """
         from pylon import cache as _cache
 
-        _cache.invalidate_for(compiled)
+        _cache.invalidate_for(compiled, database=self._cache_database)
 
     async def _run_compiled(self, compiled: CompiledQuery, params: list[Any]) -> list[Any]:
         """Run an already-compiled statement — what a script's statements are."""
@@ -267,7 +269,9 @@ class RetryingTransaction:
 
         pool = await self._client._connected_pool()
         pgcon_tx = await pool.transaction(self._isolation)
-        tx = AsyncTransaction(pgcon_tx, self._client._globals, self._client._config_options)
+        tx = AsyncTransaction(
+            pgcon_tx, self._client._globals, self._client._config_options, self._client._cache_database
+        )
         self._prev_tx = tx
         self._attempt += 1
         return tx
@@ -317,6 +321,10 @@ class Client:
         self._globals: dict[str, Any] = {}
         self._config_options: dict[str, Any] = {}
 
+    @property
+    def _cache_database(self) -> str:
+        return _cache_database(self._config.database)
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -330,9 +338,7 @@ class Client:
             if self._ref.pool is not None:
                 return
             self._ref.closed = False
-            dsn = self._config.database.dsn or _build_dsn(self._config.database)
-            # Swap the pylon:// scheme for postgresql:// if present.
-            dsn = dsn.replace('pylon://', 'postgresql://', 1)
+            dsn = _dsn_of(self._config.database)
             # `pgcon_connect` already raises the correctly-mapped
             # `ConnectionFailedError`/`ConnectionTimeoutError` itself (see
             # `pgcon_connect_err` in `pgcon.rs`) — no try/except needed here
@@ -499,7 +505,7 @@ class Client:
 
         from pylon import cache as _cache
 
-        cached = _cache.get(compiled, params, self._config.cache)
+        cached = _cache.get(compiled, params, self._config.cache, database=self._cache_database)
         if cached is not None:
             return _hydrate(cached, compiled)
 
@@ -507,10 +513,10 @@ class Client:
         # `pylon.exceptions.*` instance on failure (see `pgcon_err` in
         # `pgcon.rs`) — no exception translation needed here.
         rows = await pool.query_compiled(compiled, params, _trigger_globals(compiled, self._globals))
-        _cache.put(compiled, params, rows, self._config.cache)
+        _cache.put(compiled, params, rows, self._config.cache, database=self._cache_database)
         # `client.query("insert ... ")` is a normal way to insert and read the
         # row back, so a read path can be a write path too.
-        _cache.invalidate_for(compiled)
+        _cache.invalidate_for(compiled, database=self._cache_database)
         return _hydrate(rows, compiled)
 
     async def query_single(self, pyql: str, *args: Any, **kwargs: Any) -> Any | None:
@@ -533,7 +539,7 @@ class Client:
 
         from pylon import cache as _cache
 
-        cached = _cache.get(compiled, params, self._config.cache)
+        cached = _cache.get(compiled, params, self._config.cache, database=self._cache_database)
         if cached is not None:
             if len(cached) > 1:
                 raise ResultCardinalityError(f'query_single expected at most one result, got {len(cached)}.')
@@ -544,8 +550,8 @@ class Client:
         rows = await pool.query_compiled(compiled, params, _trigger_globals(compiled, self._globals))
         if len(rows) > 1:
             raise ResultCardinalityError(f'query_single expected at most one result, got {len(rows)}.')
-        _cache.put(compiled, params, rows, self._config.cache)
-        _cache.invalidate_for(compiled)
+        _cache.put(compiled, params, rows, self._config.cache, database=self._cache_database)
+        _cache.invalidate_for(compiled, database=self._cache_database)
         if not rows:
             return None
         return _hydrate(rows, compiled)[0]
@@ -571,7 +577,7 @@ class Client:
         await pool.execute_compiled(compiled, params, _trigger_globals(compiled, self._globals))
         from pylon import cache as _cache
 
-        _cache.invalidate_for(compiled)
+        _cache.invalidate_for(compiled, database=self._cache_database)
 
     async def listen(self, channel: str) -> AsyncGenerator[Any]:
         """Listen for `NOTIFY` payloads on a schema-declared `Channel`.
@@ -633,14 +639,16 @@ class Client:
 
         from pylon import cache as _cache
 
-        hit, cached = _cache.get_json(compiled, params, self._config.cache, kind='json_all')
+        hit, cached = _cache.get_json(
+            compiled, params, self._config.cache, kind='json_all', database=self._cache_database
+        )
         if hit:
             return cached if cached is not None else '[]'
 
         rows = await pool.query_compiled(compiled, params, _trigger_globals(compiled, self._globals))
         value = _json_array(rows, compiled)
-        _cache.put_json(compiled, params, value, self._config.cache, kind='json_all')
-        _cache.invalidate_for(compiled)
+        _cache.put_json(compiled, params, value, self._config.cache, kind='json_all', database=self._cache_database)
+        _cache.invalidate_for(compiled, database=self._cache_database)
         return value
 
     async def query_single_json(self, pyql: str, *args: Any, **kwargs: Any) -> str | None:
@@ -659,7 +667,9 @@ class Client:
 
         from pylon import cache as _cache
 
-        hit, cached = _cache.get_json(compiled, params, self._config.cache, kind='json_single')
+        hit, cached = _cache.get_json(
+            compiled, params, self._config.cache, kind='json_single', database=self._cache_database
+        )
         if hit:
             return cached
 
@@ -667,12 +677,14 @@ class Client:
         if len(rows) > 1:
             raise ResultCardinalityError(f'query_single_json expected at most one result, got {len(rows)}.')
         if not rows:
-            _cache.put_json(compiled, params, None, self._config.cache, kind='json_single')
-            _cache.invalidate_for(compiled)
+            _cache.put_json(
+                compiled, params, None, self._config.cache, kind='json_single', database=self._cache_database
+            )
+            _cache.invalidate_for(compiled, database=self._cache_database)
             return None
         value = _json_documents(rows, compiled)[0]
-        _cache.put_json(compiled, params, value, self._config.cache, kind='json_single')
-        _cache.invalidate_for(compiled)
+        _cache.put_json(compiled, params, value, self._config.cache, kind='json_single', database=self._cache_database)
+        _cache.invalidate_for(compiled, database=self._cache_database)
         return value
 
     async def query_required_single_json(self, pyql: str, *args: Any, **kwargs: Any) -> str:
@@ -1251,6 +1263,21 @@ def _build_dsn(db: Any) -> str:
     """Construct a DSN string from discrete :class:`~pylon.config.DatabaseConfig` fields."""
     password_part = f':{db.password}' if db.password else ''
     return f'postgresql://{db.user}{password_part}@{db.host}:{db.port}/{db.name}'
+
+
+def _dsn_of(db: DatabaseConfig) -> str:
+    """The `postgresql://` DSN a client connects to *db* through."""
+    dsn = db.dsn or _build_dsn(db)
+    return dsn.replace('pylon://', 'postgresql://', 1)
+
+
+@functools.cache
+def _cache_database(db: DatabaseConfig) -> str:
+    """The database a client on *db* scopes its cache entries to — see
+    `pylon.cache.database_of`."""
+    from pylon import cache as _cache
+
+    return _cache.database_of(_dsn_of(db))
 
 
 async def _check_internal_schema(pool: PgconPool) -> None:

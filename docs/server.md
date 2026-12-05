@@ -34,11 +34,11 @@ On startup, `pylon-server` spawns whatever background workers your schema and `p
 
 - **Vector-index worker** — if the schema declares any `VectorIndex` with a matching `[models.*]` entry.
 - **Search-index worker(s)** — OpenSearch and/or Meilisearch, if the schema declares a matching `SearchIndex(backend=...)` and `[search]` is configured.
-- **Cache-invalidation worker** — if `[cache].enabled = true`. Shares the same LMDB handle `pylon-server`'s own read-through query cache already opened, rather than opening a second one (LMDB refuses a second `Env::open` on the same path within one process).
+- **Cache-invalidation worker** — if `[cache].enabled = true`. Shares the same LMDB handle `pylon-server`'s own read-through query cache already opened, rather than opening a second one (LMDB refuses a second `Env::open` on the same path within one process). That one cache serves every connection, with each entry scoped to its database (see [`[cache]`](config.md#cache)), so each connection runs its own invalidation worker and evicts only its own database's entries.
 
 A worker that fails to start (missing config, bad client construction) logs a message and is skipped — not a startup-fatal error, unlike the database connection itself.
 
-Every named `[database.<name>]` connection gets its own vector-index, search-index and partition-maintenance workers, the same as the base connection; its search workers write under that connection's [`search_index_prefix`](config.md#branch-configs). A named connection never holds up startup: until its database can be reached and has a schema snapshot, its workers wait and retry, and if one of them stops (the database was dropped or recreated) they are all restarted against the freshly read schema. The cache-invalidation worker stays with the base connection only.
+Every named `[database.<name>]` connection gets its own vector-index, search-index, partition-maintenance and cache-invalidation workers, the same as the base connection; its search workers write under that connection's [`search_index_prefix`](config.md#branch-configs). A named connection never holds up startup: until its database can be reached and has a schema snapshot, its workers wait and retry, and if one of them stops (the database was dropped or recreated) they are all restarted against the freshly read schema.
 
 ### Signals are the one worker never spawned here
 

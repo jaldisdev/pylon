@@ -22,8 +22,9 @@
 //! `pylon/cli/commands/worker.py::build_worker_tasks(schema, config,
 //! shared_cache=True)`'s own worker set (`asyncio.ensure_future`'d there,
 //! `tokio::spawn`'d here — cancelled on shutdown either way). Every
-//! configured connection gets its own index and partition workers, not just
-//! the base one: a named connection's database has its own outboxes.
+//! configured connection gets its own index, partition and cache
+//! invalidation workers, not just the base one: a named connection's
+//! database has its own outboxes and its own invalidation notifications.
 //!
 //! The signals dispatcher is deliberately excluded here (unlike every
 //! other worker `build_worker_tasks` can return) — it needs a live
@@ -95,25 +96,9 @@ pub fn spawn(
     pylon_workers::metrics::install_pool_wait_observer();
 
     let mut set = JoinSet::new();
-    let dsn = db.dsn_string();
-    database_workers(&mut set, schema, config, db, "", toggles);
+    database_workers(&mut set, schema, config, db, "", cache.as_ref(), toggles);
 
-    if toggles.cache == Some(false) {
-        if cache.is_some() {
-            eprintln!("pylon-server: CacheInvalidationWorker disabled (--disable-cache-worker)");
-        }
-    } else if let Some(cache) = cache {
-        eprintln!(
-            "pylon-server: CacheInvalidationWorker started (shared cache)  channel={}",
-            pylon_workers::CACHE_NOTIFY_CHANNEL
-        );
-        set.spawn(async move {
-            match CacheInvalidationWorker::connect_with_cache(&dsn, cache).await {
-                Ok(worker) => worker.run().await,
-                Err(e) => eprintln!("pylon-server: failed to start CacheInvalidationWorker: {e}"),
-            }
-        });
-    } else if toggles.cache == Some(true) {
+    if cache.is_none() && toggles.cache == Some(true) {
         eprintln!(
             "pylon-server: --cache-worker given but [cache].enabled = false in pylon.toml; \
              no cache handle to attach to, so there's nothing to invalidate"
@@ -144,20 +129,32 @@ pub fn spawn(
 /// database dropped or recreated), the rest are stopped too and the set is
 /// started over against a freshly read schema.
 ///
-/// The cache invalidation worker is not among them: it evicts from the one
-/// cache this process shares across connections, and stays with the base.
-pub fn spawn_named(config: &Config, toggles: WorkerToggles) -> JoinSet<()> {
+/// `cache` is the one handle every connection's client shares; each
+/// connection's invalidation worker evicts only that database's entries.
+pub fn spawn_named(config: &Config, cache: Option<Arc<pylon_cache::Cache>>, toggles: WorkerToggles) -> JoinSet<()> {
     let mut set = JoinSet::new();
     for (name, db) in &config.connections {
         if name == "default" {
             continue;
         }
-        set.spawn(supervise(name.clone(), db.clone(), config.clone(), toggles));
+        set.spawn(supervise(
+            name.clone(),
+            db.clone(),
+            config.clone(),
+            cache.clone(),
+            toggles,
+        ));
     }
     set
 }
 
-async fn supervise(name: String, db: DatabaseConfig, config: Config, toggles: WorkerToggles) {
+async fn supervise(
+    name: String,
+    db: DatabaseConfig,
+    config: Config,
+    cache: Option<Arc<pylon_cache::Cache>>,
+    toggles: WorkerToggles,
+) {
     let tag = format!("[{name}] ");
     let mut waiting = false;
     loop {
@@ -171,7 +168,7 @@ async fn supervise(name: String, db: DatabaseConfig, config: Config, toggles: Wo
             Ok(schema) => {
                 waiting = false;
                 let mut workers = JoinSet::new();
-                database_workers(&mut workers, &schema, &config, &db, &tag, toggles);
+                database_workers(&mut workers, &schema, &config, &db, &tag, cache.as_ref(), toggles);
                 if workers.is_empty() {
                     return;
                 }
@@ -195,17 +192,37 @@ async fn read_schema(db: &DatabaseConfig) -> pylon_client::Result<SchemaDescript
 }
 
 /// The workers each database needs for itself: its vector and search
-/// indexes, and partition maintenance. `tag` names a named connection in
-/// the log lines (empty for the base).
+/// indexes, partition maintenance, and invalidating its entries in the
+/// shared cache. `tag` names a named connection in the log lines (empty
+/// for the base).
 fn database_workers(
     set: &mut JoinSet<()>,
     schema: &SchemaDescriptor,
     config: &Config,
     db: &DatabaseConfig,
     tag: &str,
+    cache: Option<&Arc<pylon_cache::Cache>>,
     toggles: WorkerToggles,
 ) {
     let dsn = db.dsn_string();
+
+    if toggles.cache == Some(false) {
+        if cache.is_some() {
+            eprintln!("pylon-server: {tag}CacheInvalidationWorker disabled (--disable-cache-worker)");
+        }
+    } else if let Some(cache) = cache {
+        eprintln!(
+            "pylon-server: {tag}CacheInvalidationWorker started (shared cache)  channel={}",
+            pylon_workers::CACHE_NOTIFY_CHANNEL
+        );
+        let (dsn, cache, tag) = (dsn.clone(), cache.clone(), tag.to_string());
+        set.spawn(async move {
+            match CacheInvalidationWorker::connect_with_cache(&dsn, cache).await {
+                Ok(worker) => worker.run().await,
+                Err(e) => eprintln!("pylon-server: {tag}failed to start CacheInvalidationWorker: {e}"),
+            }
+        });
+    }
 
     if toggles.vector == Some(false) {
         eprintln!("pylon-server: {tag}VectorIndexWorker disabled (--disable-vector-worker)");
