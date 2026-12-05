@@ -318,6 +318,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires a live Postgres via PYLON_PGCON_TEST_DSN"]
     async fn a_prefixed_database_writes_to_its_own_index() {
         assert_eq!(deleted_from(None, None).await, "blog__post");
         assert_eq!(
