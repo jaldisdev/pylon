@@ -123,7 +123,7 @@ Recomputes a hand-edited migration's content hash (its ID) and rewrites the file
 
 ### `pylon migration squash`
 
-Collapses a contiguous range of on-disk migrations into one file, computing the *net* DDL via an ephemeral shadow database (requires `CREATEDB` privilege on the target Postgres server — the shadow database is created, the pre-range and in-range migrations are applied to it in turn to compute a before/after diff, then it's dropped).
+Collapses a contiguous range of on-disk migrations into one file, computing the *net* DDL via an ephemeral shadow database (requires `CREATEDB` privilege on the target Postgres server — the shadow database is created, the pre-range and in-range migrations are applied to it in turn to compute a before/after diff, then it's dropped). A migration in the range that changes rows (an index backfill, a column fill, a seed `INSERT`) is kept as written at its place in the range instead, since a schema diff can't carry data.
 
 The result is then replayed on a second shadow database and the schema it reaches compared with the one the constituent migrations reach; the file is written only if the two match. `--dry-run` runs that check too, so it answers "would this squash be sound" without touching anything.
 

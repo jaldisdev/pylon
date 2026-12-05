@@ -1220,6 +1220,123 @@ def test_squash_reaches_the_same_schema_as_the_migrations_it_replaces(live_pool,
         asyncio.run(cleanup())
 
 
+def test_squash_keeps_the_rows_a_migration_writes(live_pool, tmp_path, unique_module):
+    """`migration squash` dropped every data statement in the range.
+
+    The squashed body was the schema diff between two snapshots, and rows
+    leave no trace in a schema — so a hand-written seed, an index backfill
+    or a fill for a new required column vanished, and a database that only
+    ever applied the squashed file had the tables without the rows.
+
+    The seed here writes a column the next migration drops, so it is only
+    right where it was written: appended after the collapsed DDL it would
+    fail outright.
+    """
+    import json
+    import re
+
+    from click.testing import CliRunner
+    from conftest import live_db_dsn
+    from pylon._core import compute_migration_short_id, render_migration_file
+
+    from pylon.cli.commands.migrations import migration
+    from pylon.config import Config, DatabaseConfig, ProjectConfig
+
+    module = unique_module('live_squash_rows')
+    migrations_dir = tmp_path / 'migrations'
+    migrations_dir.mkdir()
+    schema_file = tmp_path / f'{module}_schema.py'
+
+    def write_schema(version: int) -> None:
+        body = '    body: str\n' if version == 1 else ''
+        tag = f"\n@pylon.type(module={module!r}, name='Tag')\nclass Tag:\n    label: str\n" if version == 2 else ''
+        schema_file.write_text(
+            'import pylon.schema as pylon\n\n'
+            f"@pylon.type(module={module!r}, name='Note')\n"
+            'class Note:\n'
+            '    title: str\n'
+            f'{body}{tag}'
+        )
+
+    config = Config(database=DatabaseConfig(dsn=live_db_dsn()), project=ProjectConfig(schema_dir=tmp_path))
+    obj = {'config': config}
+    runner = CliRunner()
+    written: list[str] = []
+
+    def chain_files() -> list[str]:
+        return [f.read_text() for f in sorted(migrations_dir.glob('*.sql'))]
+
+    async def replay(bodies: list[str]) -> tuple[dict, list[str]]:
+        """Apply `bodies` to a throwaway database; return its dump and Note titles."""
+        from pylon._core import introspect_db_dump, migration_apply_one, parse_migration, pgcon_connect
+
+        from pylon.cli.commands.migrations import _shadow_database
+
+        admin_pool = await pgcon_connect(live_db_dsn(), 2)
+        try:
+            async with _shadow_database(admin_pool, live_db_dsn()) as pool:
+                for i, body in enumerate(bodies, start=1):
+                    await migration_apply_one(pool, parse_migration(body, f'{i:05d}_replay'), False)
+                rows = await pool.query_named(f'SELECT title FROM "{module}"."Note" ORDER BY title', [])
+                return json.loads((await introspect_db_dump(pool)).to_json()), [r['title'] for r in rows]
+        finally:
+            await admin_pool.close()
+
+    try:
+        write_schema(1)
+        result = runner.invoke(migration.commands['create'], CREATE, obj=obj)
+        assert result.exit_code == 0, result.output
+        written = chain_files()
+        result = runner.invoke(migration.commands['apply'], [], obj=obj)
+        assert result.exit_code == 0, result.output
+
+        onto = re.search(r'^-- migration: (\S+)$', written[0], re.MULTILINE).group(1)
+        insert = f'INSERT INTO "{module}"."Note" (title, body) VALUES' + " ('seeded', 'x');"
+        seed = f'\n-- seed the first note\n{insert}\n'
+        (migrations_dir / f'00002_{compute_migration_short_id(seed, onto)}.sql').write_text(
+            render_migration_file(onto, seed)
+        )
+        written = chain_files()
+        result = runner.invoke(migration.commands['apply'], [], obj=obj)
+        assert result.exit_code == 0, result.output
+
+        write_schema(2)
+        result = runner.invoke(migration.commands['create'], CREATE, obj=obj)
+        assert result.exit_code == 0, result.output
+        written = chain_files()
+        assert len(written) == 3, written
+        result = runner.invoke(migration.commands['apply'], [], obj=obj)
+        assert result.exit_code == 0, result.output
+
+        result = runner.invoke(migration.commands['squash'], ['--count', '3'], obj=obj)
+        assert result.exit_code == 0, result.output
+        assert 'Keeping 1 migration(s) as written' in result.output, result.output
+
+        remaining = chain_files()
+        assert len(remaining) == 1, remaining
+        squashed = remaining[0]
+        written.append(squashed)
+        insert_at = squashed.index('INSERT INTO')
+        assert squashed.index('"body"') < insert_at < squashed.index('DROP COLUMN'), squashed
+
+        async def check() -> None:
+            replayed, replayed_rows = await replay(written[:3])
+            collapsed, collapsed_rows = await replay([squashed])
+            assert replayed == collapsed
+            assert replayed_rows == collapsed_rows == ['seeded']
+
+        asyncio.run(check())
+    finally:
+        migration_ids = re.findall(r'^-- migration: (\S+)$', '\n'.join(written), re.MULTILINE)
+
+        async def cleanup() -> None:
+            if migration_ids:
+                await live_pool.execute('DELETE FROM _pylon."Migrations" WHERE id = ANY($1)', [migration_ids])
+            await live_pool.batch_execute(f'DROP SCHEMA IF EXISTS "{module}" CASCADE;')
+
+        asyncio.run(cleanup())
+
+
 def test_apply_carries_a_pre_squash_database_onto_the_squashed_chain(live_pool, tmp_path, unique_module):
     """A database that applied the chain as it was before a squash could not
     be brought onto the squashed chain by any command.

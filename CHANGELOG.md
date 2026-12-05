@@ -23,6 +23,18 @@ from the same version number.
   connection, and `pylon database dump`/`restore` passing on a failed
   `pg_dump`/`pg_restore` all looked like success to a script or CI job.
 
+### Migrations
+
+* `pylon migration squash` no longer drops the rows a migration writes. The
+  squashed file was the schema difference across the range, and rows leave
+  no trace in a schema: a search or vector index's backfill, the fill for a
+  new required column, the `__type__` updates of a module move and any
+  hand-written seed `INSERT` were all left out, so a database that only
+  applied the squashed file had the tables without the rows. A migration
+  that changes rows is now kept in the squashed file as written, at its
+  place in the range, and only the schema-only migrations around it are
+  collapsed. Squash names the ones it kept.
+
 ## 0.12.0 — 2026-11-27
 
 ### Migrations

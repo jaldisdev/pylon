@@ -483,6 +483,67 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     (0..=haystack.len() - needle.len()).find(|&i| &haystack[i..i + needle.len()] == needle)
 }
 
+// ── Statement classification ──────────────────────────────────────────────────
+
+/// Whether every statement in `body` only changes the schema, and none
+/// touches rows.
+///
+/// A squash collapses a range by diffing two schema snapshots, which can only
+/// carry what the catalog shows. A data statement — an index backfill, a
+/// fill for a new required column, a hand-written seed `INSERT` — leaves no
+/// trace there, so a migration holding one has to be kept as written instead.
+///
+/// Errs towards "not schema-only": a `DO` block or a top-level `SELECT` can
+/// run anything, so either one counts as data. Misjudging a migration that
+/// way only costs the squash some compaction; the other way loses rows.
+pub fn is_schema_only(body: &str) -> bool {
+    parse_steps(body)
+        .iter()
+        .flat_map(|(_, sql)| split_statements(sql))
+        .all(|stmt| match leading_keyword(&stmt) {
+            None => true,
+            Some(kw) => ["CREATE", "ALTER", "DROP", "COMMENT", "GRANT", "REVOKE"]
+                .iter()
+                .any(|ddl| kw.eq_ignore_ascii_case(ddl)),
+        })
+}
+
+/// The first word of `stmt` once leading comments are skipped, or `None`
+/// for a statement that is nothing but comments.
+fn leading_keyword(stmt: &str) -> Option<&str> {
+    let mut rest = stmt.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, tail)| tail).trim_start();
+        } else if rest.starts_with("/*") {
+            let bytes = rest.as_bytes();
+            let mut depth = 0usize;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            rest = rest[i.min(rest.len())..].trim_start();
+        } else {
+            break;
+        }
+    }
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -738,6 +799,52 @@ mod tests {
     #[test]
     fn test_parse_steps_empty_body() {
         assert_eq!(parse_steps(""), vec![(true, String::new())]);
+    }
+
+    // ── is_schema_only ────────────────────────────────────────────────────
+
+    #[test]
+    fn schema_only_accepts_plain_ddl_across_steps() {
+        let body = "\nCREATE TABLE a (id int8);\nALTER TABLE a ADD COLUMN b text;\n\n\
+                    -- pylon:step non-transactional\nCREATE INDEX CONCURRENTLY i ON a (b);\n\
+                    -- pylon:step\nDROP TABLE c;\ncomment on table a is 'x';\n";
+        assert!(is_schema_only(body));
+    }
+
+    #[test]
+    fn schema_only_ignores_comment_only_statements() {
+        assert!(is_schema_only(
+            "\n-- pylon: non-DDL schema change — nothing to run.\n-- content fingerprint: abc\n"
+        ));
+        assert!(is_schema_only(""));
+    }
+
+    #[test]
+    fn schema_only_looks_past_leading_comments() {
+        assert!(is_schema_only("-- why\n/* outer /* inner */ */ CREATE TABLE a ();"));
+        assert!(!is_schema_only("-- seed the defaults\nINSERT INTO a VALUES (1);"));
+    }
+
+    #[test]
+    fn schema_only_rejects_data_statements() {
+        for stmt in [
+            "INSERT INTO _pylon.\"IndexOutbox\" (type_name) SELECT 'x' FROM a",
+            "UPDATE a SET b = 1",
+            "delete from a",
+            "WITH x AS (SELECT 1) INSERT INTO a SELECT * FROM x",
+            "SELECT setval('s', 1)",
+            "DO $$ BEGIN UPDATE a SET b = 1; END $$",
+            "TRUNCATE a",
+        ] {
+            assert!(!is_schema_only(&format!("CREATE TABLE a ();\n{stmt};\n")), "{stmt}");
+        }
+    }
+
+    #[test]
+    fn schema_only_does_not_read_inside_function_bodies() {
+        let body = "CREATE FUNCTION f() RETURNS trigger AS $$ BEGIN INSERT INTO a VALUES (1); \
+                    RETURN NEW; END $$ LANGUAGE plpgsql;";
+        assert!(is_schema_only(body));
     }
 
     // ── split_statements ──────────────────────────────────────────────────

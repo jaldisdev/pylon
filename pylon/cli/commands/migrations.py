@@ -1645,19 +1645,29 @@ def _assemble_migration_body(ops: list[tuple[str, bool]]) -> str:
     groups a -- pylon:step or -- pylon:step non-transactional marker is emitted
     so the apply command knows where transaction boundaries fall.
     """
-    if not ops:
-        return ''
+    return _render_steps(_group_ops(ops))
 
-    # Group consecutive ops by their non_transactional flag.
-    groups: list[tuple[bool, list[str]]] = []  # [(non_transactional, [sql, ...]), ...]
+
+def _group_ops(ops: list[tuple[str, bool]]) -> list[tuple[bool, str]]:
+    """Merge consecutive (sql, non_transactional) ops into (non_transactional, sql) steps."""
+    groups: list[tuple[bool, list[str]]] = []
     for sql, non_tx in ops:
         if groups and groups[-1][0] == non_tx:
             groups[-1][1].append(sql)
         else:
             groups.append((non_tx, [sql]))
+    return [(non_tx, '\n'.join(sqls)) for non_tx, sqls in groups]
+
+
+def _render_steps(steps: list[tuple[bool, str]]) -> str:
+    """Render (non_transactional, sql) steps as a migration body, one
+    `-- pylon:step` marker between each — never merged, so a step that has
+    to commit before the next one runs stays its own transaction."""
+    if not steps:
+        return ''
 
     parts: list[str] = []
-    for i, (non_tx, sqls) in enumerate(groups):
+    for i, (non_tx, sql) in enumerate(steps):
         # The first group needs a marker too when it is non-transactional:
         # without one, a migration that is *entirely* CONCURRENTLY statements
         # carries no marker at all and apply wraps it in a transaction, which
@@ -1668,7 +1678,7 @@ def _assemble_migration_body(ops: list[tuple[str, bool]]) -> str:
             parts.append('-- pylon:step non-transactional')
         elif i > 0:
             parts.append('-- pylon:step')
-        parts.append('\n'.join(sqls))
+        parts.append(sql)
 
     return '\n' + '\n\n'.join(parts) + '\n'
 
@@ -1842,31 +1852,40 @@ async def _squash(
     )
 
     pre_range = chain[:range_start]
+    segments = _squash_segments(squash_range)
+    kept = [members[0].filename for verbatim, members in segments if verbatim]
+    if kept:
+        click.echo(f'Keeping {len(kept)} migration(s) as written, since they change rows: {", ".join(kept)}')
 
-    # ── Compute the net DDL on an ephemeral shadow database ───────────────────
+    # ── Compute the squashed body on an ephemeral shadow database ─────────────
     dsn = _pg_dsn(config)
     admin_pool = await pgcon_connect(dsn, 2)
     try:
+        steps: list[tuple[bool, str]] = []
         async with _shadow_database(admin_pool, dsn) as shadow_pool:
             for m in pre_range:
                 await _apply_one(shadow_pool, m, False)
             before_dump = await introspect_db_dump(shadow_pool)
 
-            for m in squash_range:
-                await _apply_one(shadow_pool, m, False)
-            after_dump = await introspect_db_dump(shadow_pool)
+            for verbatim, members in segments:
+                for m in members:
+                    await _apply_one(shadow_pool, m, False)
+                after_dump = await introspect_db_dump(shadow_pool)
+                if verbatim:
+                    steps += [(not tx, sql.strip()) for tx, sql in members[0].steps if sql.strip()]
+                else:
+                    try:
+                        steps += _group_ops(diff_dumps(before_dump, after_dump))
+                    except ValueError as exc:
+                        raise click.ClickException(
+                            f'This range cannot be collapsed into one migration: {exc}\nNothing was written.'
+                        ) from exc
+                before_dump = after_dump
 
-        try:
-            ops = diff_dumps(before_dump, after_dump)
-        except ValueError as exc:
-            raise click.ClickException(
-                f'This range cannot be collapsed into one migration: {exc}\nNothing was written.'
-            ) from exc
-
-        if not ops:
+        if not steps:
             raise click.ClickException('Squash range produces no net DDL changes — nothing to write.')
 
-        body = _assemble_migration_body(ops)
+        body = _render_steps(steps)
         new_short_id = compute_migration_short_id(body, onto, squashed_ids)
         content = render_migration_file(onto, body, squashed_ids)
 
@@ -1913,6 +1932,27 @@ async def _squash(
     _renumber_migrations(d)
 
     click.echo(f'Squashed {len(squash_range)} migration(s) → {filename}')
+
+
+def _squash_segments(squash_range: list) -> list[tuple[bool, list]]:
+    """Split a squash range into `(verbatim, migrations)` segments, in order.
+
+    A run of schema-only migrations collapses into the schema diff it nets
+    to. A migration that changes rows — an index backfill, a fill for a new
+    required column, a hand-written seed — is its own verbatim segment: a
+    schema diff carries no rows, and its statements only mean what they say
+    against the schema they were written for, which is exactly where it
+    sits between the collapsed runs around it.
+    """
+    segments: list[tuple[bool, list]] = []
+    for m in squash_range:
+        if not m.schema_only:
+            segments.append((True, [m]))
+        elif segments and not segments[-1][0]:
+            segments[-1][1].append(m)
+        else:
+            segments.append((False, [m]))
+    return segments
 
 
 @asynccontextmanager

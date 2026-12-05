@@ -1990,6 +1990,16 @@ impl MigrationFile {
     fn squashed(&self) -> Vec<String> {
         self.inner.squashed.clone()
     }
+    /// The body's `(transactional, sql)` steps, split on `-- pylon:step` markers.
+    #[getter]
+    fn steps(&self) -> Vec<(bool, String)> {
+        core::migration::parse_steps(&self.inner.body)
+    }
+    /// Whether the body only changes the schema and touches no rows.
+    #[getter]
+    fn schema_only(&self) -> bool {
+        core::migration::is_schema_only(&self.inner.body)
+    }
 }
 
 /// Parse a migration file's content. `filename` is for error messages only.
