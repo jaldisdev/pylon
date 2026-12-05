@@ -32,10 +32,11 @@ const USAGE: &str = "\
 Usage: pylon-server [OPTIONS]
 
 Run from within a Pylon project (or a subdirectory of one) containing
-pylon.toml, or pass --config to point at one explicitly.
+pylon.toml, or pass --config (or set PYLON_CONFIG) to point at one explicitly.
 
 Options:
-  --config PATH           Path to pylon.toml (skips the cwd-upward search)
+  --config PATH           Path to pylon.toml (skips the cwd-upward search;
+                           overrides PYLON_CONFIG)
   --host HOST             Override [webserver].host
   --port PORT             Override [webserver].port
   --ui / --no-ui           Override [ui].enabled

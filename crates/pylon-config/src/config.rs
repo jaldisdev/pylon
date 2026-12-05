@@ -468,19 +468,33 @@ fn find_toml(start: &Path) -> Result<PathBuf> {
     Err(Error::TomlNotFound(start.to_path_buf()))
 }
 
-/// Parses `pylon.toml`, discovered by walking up from `start_dir` (or the
-/// current working directory when `None`) — mirrors
-/// `pylon/config.py::load_config`.
+/// Names the config file to use in place of the upward search — a file of any
+/// name, or a directory to search upward from. Shared with the Python CLI.
+pub const CONFIG_ENV_VAR: &str = "PYLON_CONFIG";
+
+/// Parses `pylon.toml`, discovered by walking up from `start_dir`. With
+/// `None`, `$PYLON_CONFIG` is used if set, and otherwise the walk starts at
+/// the current working directory — mirrors `pylon/config.py::load_config`.
 pub fn load_config(start_dir: Option<&Path>) -> Result<Config> {
-    let start = match start_dir {
-        Some(p) => p.to_path_buf(),
-        None => std::env::current_dir().map_err(|e| Error::Io {
-            path: PathBuf::from("."),
-            source: e,
-        })?,
+    let env_override = match start_dir {
+        Some(_) => None,
+        None => std::env::var_os(CONFIG_ENV_VAR),
     };
-    let toml_path = find_toml(&start)?;
-    parse_config_file(toml_path)
+    parse_config_file(locate_toml(start_dir, env_override)?)
+}
+
+fn locate_toml(start_dir: Option<&Path>, env_override: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    if let Some(p) = start_dir {
+        return find_toml(p);
+    }
+    if let Some(p) = env_override.filter(|p| !p.is_empty()).map(PathBuf::from) {
+        return if p.is_dir() { find_toml(&p) } else { Ok(p) };
+    }
+    let cwd = std::env::current_dir().map_err(|e| Error::Io {
+        path: PathBuf::from("."),
+        source: e,
+    })?;
+    find_toml(&cwd)
 }
 
 /// Parses an explicit `pylon.toml` path directly — no directory walk, for
@@ -665,6 +679,40 @@ mod tests {
         let dir = ScratchDir::new("missing");
         std::fs::remove_file(dir.0.join("pylon.toml")).ok();
         assert!(matches!(load_config(Some(&dir.0)), Err(Error::TomlNotFound(_))));
+    }
+
+    #[test]
+    fn env_override_names_a_file_of_any_name() {
+        let dir = ScratchDir::new("env-file");
+        dir.write_toml("");
+        let named = dir.0.join("pylon.prod.toml");
+        std::fs::write(&named, "").unwrap();
+        assert_eq!(locate_toml(None, Some(named.clone().into())).unwrap(), named);
+    }
+
+    #[test]
+    fn env_override_directory_is_searched_upward_from() {
+        let dir = ScratchDir::new("env-dir");
+        dir.write_toml("");
+        let sub = dir.0.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(locate_toml(None, Some(sub.into())).unwrap(), dir.0.join("pylon.toml"));
+    }
+
+    #[test]
+    fn explicit_start_dir_wins_over_env_override() {
+        let dir = ScratchDir::new("env-loses");
+        dir.write_toml("");
+        let other = ScratchDir::new("env-loses-other");
+        let path = locate_toml(Some(&dir.0), Some(other.0.join("x.toml").into())).unwrap();
+        assert_eq!(path, dir.0.join("pylon.toml"));
+    }
+
+    #[test]
+    fn missing_env_override_file_is_an_io_error() {
+        let dir = ScratchDir::new("env-missing");
+        let path = locate_toml(None, Some(dir.0.join("nope.toml").into())).unwrap();
+        assert!(matches!(parse_config_file(path), Err(Error::Io { .. })));
     }
 
     #[test]

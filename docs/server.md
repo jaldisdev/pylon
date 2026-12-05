@@ -8,11 +8,11 @@
 pylon-server
 ```
 
-Discovers `pylon.toml` the same way the `pylon` CLI does — walking up from the current directory — unless `--config` points at one explicitly. Blocks until Ctrl-C.
+Discovers `pylon.toml` the same way the `pylon` CLI does — walking up from the current directory — unless `--config` or the `PYLON_CONFIG` environment variable points at one explicitly. Blocks until Ctrl-C.
 
 | Flag | Description |
 |---|---|
-| `--config PATH` | Path to `pylon.toml` (skips the upward search). |
+| `--config PATH` | Path to `pylon.toml` (skips the upward search; overrides `PYLON_CONFIG`). |
 | `--host HOST` | Override `[webserver].host`. |
 | `--port PORT` | Override `[webserver].port`. |
 | `--ui` / `--no-ui` | Override `[ui].enabled`. |

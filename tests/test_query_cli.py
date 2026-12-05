@@ -106,3 +106,67 @@ def test_the_repl_runs_against_the_named_connection(monkeypatch, tmp_path):
 
     assert result.exit_code == 0, result.output
     assert [c.database.name for c in seen] == ['other_db']
+
+
+def test_config_points_at_a_project_outside_the_working_directory(monkeypatch, tmp_path):
+    seen = _capture_client(monkeypatch)
+    project = tmp_path / 'project'
+    project.mkdir()
+    _write_project(project)
+    (project / 'pylon.toml').rename(project / 'pylon.staging.toml')
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    result = CliRunner().invoke(cli, ['-c', str(project / 'pylon.staging.toml'), '-d', 'other', 'query', 'select 1'])
+
+    assert result.exit_code == 0, result.output
+    assert [c.database.name for c in seen] == ['other_db']
+
+
+def test_config_reaches_code_that_loads_the_config_on_its_own(monkeypatch, tmp_path):
+    """`pylon.finalize()` and friends call `load_config()` with no path; they
+    must land on the file `--config` named, not rediscover one from cwd."""
+    from pylon.config import load_config
+
+    _capture_client(monkeypatch)
+    finalized_from = []
+    monkeypatch.setattr(pylon, 'finalize', lambda *a, **k: finalized_from.append(load_config().toml_path))
+    project = tmp_path / 'project'
+    project.mkdir()
+    _write_project(project)
+    decoy = tmp_path / 'decoy'
+    decoy.mkdir()
+    _write_project(decoy)
+    monkeypatch.chdir(decoy)
+
+    result = CliRunner().invoke(cli, ['--config', str(project / 'pylon.toml'), 'query', 'select 1'])
+
+    assert result.exit_code == 0, result.output
+    assert finalized_from == [project / 'pylon.toml']
+
+
+def test_the_env_var_selects_the_config(monkeypatch, tmp_path):
+    seen = _capture_client(monkeypatch)
+    project = tmp_path / 'project'
+    project.mkdir()
+    _write_project(project)
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ['query', 'select 1'], env={'PYLON_CONFIG': str(project / 'pylon.toml')})
+
+    assert result.exit_code == 0, result.output
+    assert [c.database.name for c in seen] == ['base_db']
+
+
+def test_a_missing_config_file_is_an_error_naming_it(monkeypatch, tmp_path):
+    _capture_client(monkeypatch)
+    _write_project(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ['--config', 'missing.toml', 'query', 'select 1'])
+
+    assert result.exit_code == 1
+    assert 'config file not found' in result.output
+    assert 'missing.toml' in result.output
+    assert '--config' in result.output

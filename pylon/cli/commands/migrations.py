@@ -156,7 +156,7 @@ def _complete_migration_id(ctx: click.Context, param: click.Parameter, incomplet
     try:
         from pylon.config import load_config
 
-        config = load_config()
+        config = load_config(ctx.find_root().params.get('config_path'))
         migrations = _load_migrations(_migrations_dir(config))
     except Exception:
         return []

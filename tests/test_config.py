@@ -486,6 +486,69 @@ class TestLoadConfig:
         assert cfg.models_registry['mistral_eu'].secret == 'sk-mis'
 
 
+_LOCATE_TOML = """
+[project]
+schema-dir = "dbschema"
+
+[database]
+host = "localhost"
+port = 5432
+name = "{name}"
+user = "u"
+password = "p"
+"""
+
+
+class TestConfigLocation:
+    def test_an_explicit_file_is_read_whatever_its_name(self, tmp_path):
+        (tmp_path / 'pylon.toml').write_text(_LOCATE_TOML.format(name='discovered'))
+        (tmp_path / 'pylon.prod.toml').write_text(_LOCATE_TOML.format(name='prod'))
+
+        cfg = load_config(tmp_path / 'pylon.prod.toml')
+
+        assert cfg.database.name == 'prod'
+        assert cfg.toml_path == tmp_path / 'pylon.prod.toml'
+
+    def test_a_missing_explicit_file_does_not_fall_back_to_a_parent(self, tmp_path):
+        (tmp_path / 'pylon.toml').write_text(_LOCATE_TOML.format(name='discovered'))
+
+        with pytest.raises(FileNotFoundError, match=r'pylon\.prod\.toml'):
+            load_config(tmp_path / 'pylon.prod.toml')
+
+    def test_a_directory_is_searched_upward_from(self, tmp_path):
+        (tmp_path / 'pylon.toml').write_text(_LOCATE_TOML.format(name='discovered'))
+        (tmp_path / 'sub').mkdir()
+
+        assert load_config(tmp_path / 'sub').database.name == 'discovered'
+
+    def test_the_env_var_replaces_the_upward_search(self, tmp_path, monkeypatch):
+        (tmp_path / 'pylon.toml').write_text(_LOCATE_TOML.format(name='discovered'))
+        elsewhere = tmp_path / 'elsewhere'
+        elsewhere.mkdir()
+        (elsewhere / 'other.toml').write_text(_LOCATE_TOML.format(name='from_env'))
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv('PYLON_CONFIG', str(elsewhere / 'other.toml'))
+
+        cfg = load_config()
+
+        assert cfg.database.name == 'from_env'
+        assert cfg.project.schema_dir == elsewhere / 'dbschema'
+
+    def test_an_explicit_path_wins_over_the_env_var(self, tmp_path, monkeypatch):
+        (tmp_path / 'a.toml').write_text(_LOCATE_TOML.format(name='explicit'))
+        (tmp_path / 'b.toml').write_text(_LOCATE_TOML.format(name='from_env'))
+        monkeypatch.setenv('PYLON_CONFIG', str(tmp_path / 'b.toml'))
+
+        assert load_config(tmp_path / 'a.toml').database.name == 'explicit'
+
+    def test_an_empty_env_var_is_ignored(self, tmp_path, monkeypatch):
+        (tmp_path / 'pylon.toml').write_text(_LOCATE_TOML.format(name='discovered'))
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv('PYLON_CONFIG', '')
+
+        assert load_config().database.name == 'discovered'
+
+
 # ---------------------------------------------------------------------------
 # CacheConfig
 # ---------------------------------------------------------------------------

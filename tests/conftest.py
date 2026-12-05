@@ -56,6 +56,19 @@ def pytest_configure(config: pytest.Config) -> None:
         )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_pylon_config_env():
+    """`pylon --config` writes `PYLON_CONFIG` into the process environment so
+    every later `load_config()` sees the same file; under `CliRunner` that
+    would outlive the test. Also keeps a developer's own `PYLON_CONFIG` from
+    redirecting tests that rely on the upward search."""
+    saved = os.environ.pop('PYLON_CONFIG', None)
+    yield
+    os.environ.pop('PYLON_CONFIG', None)
+    if saved is not None:
+        os.environ['PYLON_CONFIG'] = saved
+
+
 def live_db_dsn() -> str:
     """Same env var as crates/pylon-core/tests/common/mod.rs's test_dsn() — no
     hardcoded fallback, must be set explicitly.

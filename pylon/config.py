@@ -268,6 +268,8 @@ class Config:
 
 _FILENAME = 'pylon.toml'
 
+CONFIG_ENV_VAR = 'PYLON_CONFIG'
+
 
 def _find_toml(start: Path) -> Path:
     """Walk up the directory tree from *start* until ``pylon.toml`` is found."""
@@ -276,6 +278,25 @@ def _find_toml(start: Path) -> Path:
         if candidate.is_file():
             return candidate
     raise FileNotFoundError(f'Could not locate {_FILENAME!r} in {start} or any parent directory.')
+
+
+def _locate_toml(path: str | Path | None) -> Path:
+    """Resolve the config file to load.
+
+    An explicit *path* wins, then ``$PYLON_CONFIG``, then the upward search
+    from the current directory. A directory (from either source) is searched
+    upward from; anything else is taken as the file itself, whatever its name.
+    """
+    if path is None:
+        path = os.environ.get(CONFIG_ENV_VAR) or None
+        if path is None:
+            return _find_toml(Path.cwd())
+    resolved = Path(path).resolve()
+    if resolved.is_dir():
+        return _find_toml(resolved)
+    if resolved.is_file():
+        return resolved
+    raise FileNotFoundError(f'Config file {str(resolved)!r} does not exist.')
 
 
 def _resolve_secret(raw: dict[str, object], secret_key: str, env_key: str) -> str | None:
@@ -381,8 +402,11 @@ def load_config(path: str | Path | None = None) -> Config:
     """Parse a ``pylon.toml`` file and return a :class:`Config` instance.
 
     Args:
-        path: Explicit path to ``pylon.toml``.  When omitted the directory
-              tree is walked upward from the current working directory.
+        path: Explicit path to the config file (any file name), or a
+              directory to search upward from.  When omitted,
+              ``$PYLON_CONFIG`` is used the same way if set; otherwise the
+              directory tree is walked upward from the current working
+              directory.
 
     Returns:
         A fully-constructed :class:`Config`.
@@ -406,7 +430,7 @@ def load_config(path: str | Path | None = None) -> Config:
         For ``[models]``, named sub-tables are independent peer configs, not
         overrides.
     """
-    toml_path = _find_toml(Path(path).resolve() if path else Path.cwd())
+    toml_path = _locate_toml(path)
 
     with toml_path.open('rb') as fh:
         raw: dict[str, object] = tomllib.load(fh)

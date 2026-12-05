@@ -29,7 +29,10 @@ def _print_error(message: str, hint: str) -> None:
     click.echo(f'{_INFO_COLOR}Hint: {hint}{_RESET}', err=True)
 
 
-NO_CONFIG_HINT = 'Create a pylon.toml in your project root or run this command from within a Pylon project directory.'
+NO_CONFIG_HINT = (
+    'Create a pylon.toml in your project root, run this command from within a Pylon project directory, '
+    'or point at a config file with --config or PYLON_CONFIG.'
+)
 
 
 def requires_config(fn):

@@ -1,15 +1,16 @@
 # CLI reference
 
-The `pylon` command is installed as a console script (`pylon.cli:main`). Every subcommand except `pylon version` and `pylon completion` requires a `pylon.toml` — the CLI walks up from the current directory to find one (see [`config.md`](config.md)).
+The `pylon` command is installed as a console script (`pylon.cli:main`). Every subcommand except `pylon version` and `pylon completion` requires a `pylon.toml` — the CLI walks up from the current directory to find one, unless `--config` or `PYLON_CONFIG` names it (see [`config.md`](config.md)).
 
 ## Global options
 
 ```
-pylon [-d/--database NAME] [COMMAND]
+pylon [-c/--config PATH] [-d/--database NAME] [COMMAND]
 ```
 
 | Flag | Description |
 |---|---|
+| `-c`, `--config PATH` | Use this config file instead of searching upward for `pylon.toml`. The file may have any name (`pylon.prod.toml`); a directory is searched upward from. Overrides `PYLON_CONFIG`. |
 | `-d`, `--database NAME` | Use a named connection from `[database.NAME]` in `pylon.toml` instead of the base `[database]` block. Shell-completes against your configured connection names. |
 
 Running `pylon` with **no subcommand** starts an interactive PyQL session (the REPL) — equivalent to typing a query straight after connecting, no separate `pylon repl` command needed.

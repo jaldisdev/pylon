@@ -18,11 +18,13 @@
 #
 
 import dataclasses
+import os
 import sys
+from pathlib import Path
 
 import click
 
-from pylon.config import load_config
+from pylon.config import CONFIG_ENV_VAR, load_config
 
 from .banner import _BOLD_RED, _RESET
 from .commands.cache import cache
@@ -40,7 +42,7 @@ from .config import NO_CONFIG_HINT, _print_error
 def _complete_db_name(ctx: click.Context, param: click.Parameter, incomplete: str) -> list[str]:
     """Shell-completion callback: named [database.<name>] connections from pylon.toml."""
     try:
-        config = load_config()
+        config = load_config(ctx.params.get('config_path'))
     except Exception:
         return []
     return [k for k in config.connections if k != 'default' and k.startswith(incomplete)]
@@ -68,6 +70,16 @@ def main() -> None:
 
 @click.group(invoke_without_command=True)
 @click.option(
+    '-c',
+    '--config',
+    'config_path',
+    default=None,
+    metavar='PATH',
+    type=click.Path(path_type=Path),
+    is_eager=True,
+    help=f'Path to the config file, instead of searching upward for pylon.toml (env: {CONFIG_ENV_VAR}).',
+)
+@click.option(
     '-d',
     '--database',
     'db_name',
@@ -77,16 +89,31 @@ def main() -> None:
     help='Named database connection from pylon.toml (e.g. -d staging).',
 )
 @click.pass_context
-def cli(ctx: click.Context, db_name: str | None) -> None:
+def cli(ctx: click.Context, config_path: Path | None, db_name: str | None) -> None:
     """Pylon — async PostgreSQL mapper and PyQL query engine.
 
     Run without a subcommand to start an interactive PyQL session.
     """
     ctx.ensure_object(dict)
 
+    # Everything that loads the config on its own (`pylon.finalize()`,
+    # `Client()`, the workers) reads it back from the environment, so the
+    # whole command sees the same file.
+    if config_path is not None:
+        os.environ[CONFIG_ENV_VAR] = str(config_path.resolve())
+    explicit = os.environ.get(CONFIG_ENV_VAR) or None
+
     try:
         config = load_config()
-    except (FileNotFoundError, KeyError, ValueError):
+    except FileNotFoundError:
+        if explicit is not None:
+            source = '--config' if config_path is not None else CONFIG_ENV_VAR
+            _print_error(f'config file not found: {explicit}', f'Check the path given by {source}.')
+            ctx.obj['config'] = None
+            ctx.exit(1)
+            return
+        config = None
+    except (KeyError, ValueError):
         config = None
 
     if config is not None and db_name is not None:

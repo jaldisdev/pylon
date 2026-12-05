@@ -8,6 +8,8 @@ Pylon can be configured via a `pylon.toml` file (for the CLI and file-based work
 
 The CLI resolves `pylon.toml` by checking the current directory and walking up the directory tree until the file is found. The first file encountered wins — no merging across directories.
 
+To use a file elsewhere, or one with another name, pass `pylon --config PATH` or set `PYLON_CONFIG=PATH`; the flag wins over the variable. Either skips the upward search, and a directory given instead of a file is searched upward from. The variable applies to everything that loads the config without being handed a path — `pylon.finalize()`, `Client()`, the workers, `pylon-server` — so a process started with it set uses that file throughout. Relative paths inside the file (`schema-dir`, `[cache].path`) still resolve against the file's own directory.
+
 ## Resolution precedence
 
 ```
@@ -411,11 +413,11 @@ Parses a `pylon.toml` file and returns a `Config` instance. Useful when a projec
 ```python
 from pylon.config import load_config
 
-# Walk the directory tree upward from cwd
+# $PYLON_CONFIG if set, else walk the directory tree upward from cwd
 load_config()
 
-# Explicit path
-load_config('/path/to/pylon.toml')
+# Explicit path (any file name; overrides $PYLON_CONFIG)
+load_config('/path/to/pylon.prod.toml')
 ```
 
 **TOML → Python mapping:**

@@ -4,6 +4,21 @@ Notable changes per release. Versions are shared across the whole workspace:
 the `pylon-db` Python distribution and every `pylon-db-*` crate are published
 from the same version number.
 
+## 0.13.0
+
+### Command line
+
+* `pylon -c/--config PATH` names the config file instead of searching
+  upward from the current directory for `pylon.toml`, and the file may have
+  any name (`pylon.prod.toml`). The `PYLON_CONFIG` environment variable does
+  the same, with the flag taking precedence. It reaches everything that
+  loads the config on its own — `pylon.finalize()`, `Client()`, the workers
+  and `pylon-server` — so one process never mixes two files. A path that
+  doesn't exist is an error naming it, rather than a fall-back to the
+  search. `load_config(path)` now reads an explicit file of any name too;
+  it used to search upward from it, so only a file called `pylon.toml`
+  worked, and a missing one silently picked up a parent directory's.
+
 ## 0.12.0 — 2026-11-27
 
 ### Migrations
