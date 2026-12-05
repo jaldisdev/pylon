@@ -50,9 +50,10 @@ def _complete_db_name(ctx: click.Context, param: click.Parameter, incomplete: st
 
 def main() -> None:
     try:
-        cli(standalone_mode=False)
-    except click.exceptions.Exit as e:
-        sys.exit(e.exit_code)
+        # Without standalone mode, click catches `ctx.exit(code)` itself and
+        # returns the code rather than raising. No command returns an int of
+        # its own, so an int here is that code.
+        exit_code = cli(standalone_mode=False)
     except click.ClickException as e:
         e.show()
         sys.exit(e.exit_code)
@@ -66,6 +67,8 @@ def main() -> None:
     except Exception as e:
         click.echo(f'{_BOLD_RED}error:{_RESET} {e}', err=True)
         sys.exit(1)
+    if isinstance(exit_code, int):
+        sys.exit(exit_code)
 
 
 @click.group(invoke_without_command=True)

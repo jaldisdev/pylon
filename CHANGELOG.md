@@ -18,6 +18,10 @@ from the same version number.
   search. `load_config(path)` now reads an explicit file of any name too;
   it used to search upward from it, so only a file called `pylon.toml`
   worked, and a missing one silently picked up a parent directory's.
+* A failing `pylon` command now exits non-zero. The error was printed but
+  the exit status was always 0 — no `pylon.toml`, an unknown `-d`
+  connection, and `pylon database dump`/`restore` passing on a failed
+  `pg_dump`/`pg_restore` all looked like success to a script or CI job.
 
 ## 0.12.0 — 2026-11-27
 
