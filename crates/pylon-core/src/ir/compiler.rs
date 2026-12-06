@@ -2570,25 +2570,27 @@ impl<'a> Compiler<'a> {
     /// The junction tables `dml` writes, mapped to the CTE the emitter names
     /// for each append (`{cte}__ml_add_{i}`, see `emit_ml_append_cte`). A walk
     /// off that mutation reads them from there, because Postgres shows a
-    /// sibling CTE's inserts nowhere else. Only appends carrying no link
-    /// properties qualify: the append CTE returns just the two id columns, so
-    /// a walk reading `@prop` off one would name a column it does not have.
+    /// sibling CTE's inserts nowhere else.
     fn junction_overrides_for(dml: &IrStmt, cte_name: &str) -> HashMap<String, JunctionReadOverride> {
-        let appends = match dml {
-            IrStmt::Insert(ins) => &ins.multi_link_appends,
-            IrStmt::Update(upd) => &upd.multi_link_appends,
+        let (appends, nested_ctes) = match dml {
+            IrStmt::Insert(ins) => (&ins.multi_link_appends, &ins.nested_ctes),
+            IrStmt::Update(upd) => (&upd.multi_link_appends, &upd.nested_ctes),
             _ => return HashMap::new(),
         };
         appends
             .iter()
             .enumerate()
-            .filter(|(_, append)| append.values.link_props.is_empty())
             .map(|(i, append)| {
                 // The targets themselves may also have been inserted by this
                 // statement, in which case they are only in their own CTE too.
                 let targets = match &append.values.source {
-                    IrMultiLinkValueSource::CteRef(target_cte) => Some(format!("@cte:{target_cte}")),
-                    _ => None,
+                    IrMultiLinkValueSource::CteRef(target_cte) => Some(TargetsOverride::Cte(target_cte.clone())),
+                    source => {
+                        let mut ctes = Vec::new();
+                        let mut reads_table = false;
+                        Self::collect_value_ctes(source, nested_ctes, &mut ctes, &mut reads_table);
+                        (!ctes.is_empty()).then_some(TargetsOverride::Union { ctes, reads_table })
+                    }
                 };
                 (
                     append.junction_table.clone(),
@@ -5252,8 +5254,8 @@ impl<'a> Compiler<'a> {
                 let target = IrSource {
                     poly: None,
                     type_name: format!("{}::{}", target_td.module, target_td.name),
-                    table: match override_for_step.as_ref().and_then(|o| o.targets.clone()) {
-                        Some(cte) => cte,
+                    table: match override_for_step.as_ref().and_then(|o| o.targets.as_ref()) {
+                        Some(targets) => targets.table(&target_td.table),
                         None => target_td.table.clone(),
                     },
                     alias: target_alias.clone(),
@@ -17165,7 +17167,28 @@ impl<'a> Compiler<'a> {
 #[derive(Clone)]
 struct JunctionReadOverride {
     junction: String,
-    targets: Option<String>,
+    targets: Option<TargetsOverride>,
+}
+
+#[derive(Clone)]
+enum TargetsOverride {
+    /// Every target was inserted by the one nested CTE.
+    Cte(String),
+    /// Several nested CTEs wrote targets, maybe beside rows already in the
+    /// table — see `super::encode_cte_union`.
+    Union {
+        ctes: Vec<super::CteRows>,
+        reads_table: bool,
+    },
+}
+
+impl TargetsOverride {
+    fn table(&self, own_table: &str) -> String {
+        match self {
+            TargetsOverride::Cte(name) => format!("@cte:{name}"),
+            TargetsOverride::Union { ctes, reads_table } => super::encode_cte_union(own_table, *reads_table, ctes),
+        }
+    }
 }
 
 /// What an `UNLESS CONFLICT … ELSE (UPDATE …)` clause contributes: the
@@ -18548,7 +18571,9 @@ impl<'a> Compiler<'a> {
                 let IrShapePointer::MultiLink(link) = pointer else {
                     continue;
                 };
-                let IrMultiLinkJoin::Standard { junction_table, .. } = &mut link.join else {
+                let (IrMultiLinkJoin::Standard { junction_table, .. }
+                | IrMultiLinkJoin::Through { junction_table, .. }) = &mut link.join
+                else {
                     continue;
                 };
                 // Over a type with subtypes the read names every table's
@@ -18570,6 +18595,21 @@ impl<'a> Compiler<'a> {
                             source.poly = None;
                             if inserted {
                                 Self::name_the_inserted_type(source, shape);
+                            }
+                        }
+                    }
+                } else {
+                    // `teams := { (insert Team …), (insert Team …) }` is a
+                    // union of nested-DML CTEs, possibly alongside existing
+                    // rows. The targets are read from every one of those CTEs,
+                    // plus the table itself when some of them already existed.
+                    let mut ctes = Vec::new();
+                    let mut reads_table = false;
+                    Self::collect_value_ctes(&appends[index].values.source, nested_ctes, &mut ctes, &mut reads_table);
+                    if !ctes.is_empty() {
+                        for row in &mut link.subquery.rows {
+                            if let IrRowSource::Bound { source, .. } = row {
+                                source.table = super::encode_cte_union(&source.table, reads_table, &ctes);
                             }
                         }
                     }
@@ -18613,6 +18653,36 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
+        }
+    }
+
+    /// The statement's own DML CTEs a multi-link value draws its targets from,
+    /// with the type each writes. `reads_table` is set when some targets come
+    /// from anywhere else, i.e. rows that were already in the table.
+    fn collect_value_ctes(
+        source: &IrMultiLinkValueSource,
+        nested_ctes: &[IrCteDef],
+        ctes: &mut Vec<(String, String)>,
+        reads_table: &mut bool,
+    ) {
+        match source {
+            IrMultiLinkValueSource::CteRef(name) => match nested_ctes.iter().find(|c| c.name == *name) {
+                Some(cte) if !ctes.iter().any(|(n, _)| n == name) => {
+                    ctes.push((cte.name.clone(), cte.type_name.clone()));
+                }
+                Some(_) => {}
+                None => *reads_table = true,
+            },
+            IrMultiLinkValueSource::Union(a, b) => {
+                Self::collect_value_ctes(&a.source, nested_ctes, ctes, reads_table);
+                Self::collect_value_ctes(&b.source, nested_ctes, ctes, reads_table);
+            }
+            IrMultiLinkValueSource::Asserted { inner, .. } => {
+                Self::collect_value_ctes(&inner.source, nested_ctes, ctes, reads_table);
+            }
+            IrMultiLinkValueSource::Select(_)
+            | IrMultiLinkValueSource::PathSelect(_)
+            | IrMultiLinkValueSource::Function(_) => *reads_table = true,
         }
     }
 

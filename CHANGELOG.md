@@ -69,6 +69,15 @@ from the same version number.
   has to be upgraded together: an older one's entries aren't scoped, and
   a newer worker can't evict them.
 
+### Query compilation
+
+* `select (insert … { teams := { (insert Team …), (insert Team …) } }) {
+  teams: { … } }` returns every team it inserted. With two or more nested
+  inserts in a multi-link, the rows were all stored but the statement's own
+  shape returned the link as empty, and with a nested insert beside
+  existing targets it returned only the existing ones. Link properties set
+  on the inserted targets (`@role`) are read back too.
+
 ## 0.12.0 — 2026-11-27
 
 ### Migrations

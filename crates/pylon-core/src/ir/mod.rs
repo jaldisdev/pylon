@@ -1510,6 +1510,51 @@ pub fn parse_inherited_junction(name: &str) -> Option<(Vec<QualifiedTable>, Vec<
     Some((tables, columns.split('\u{1f}').map(str::to_string).collect()))
 }
 
+/// Marks a source table name that stands for the rows several of the
+/// statement's own DML CTEs wrote, optionally together with the table itself.
+/// Postgres does not show a statement's CTE writes to the rest of it, so a
+/// read of what those CTEs wrote has to go through the CTEs.
+const CTE_UNION: &str = "@cte-union:";
+
+/// One DML CTE in a `CTE_UNION` source: its name and the type it writes.
+pub type CteRows = (String, String);
+
+/// The source name for the union of `ctes`, with `table`'s own rows included
+/// when `reads_table` is set.
+pub fn encode_cte_union(table: &str, reads_table: bool, ctes: &[CteRows]) -> String {
+    let ctes = ctes
+        .iter()
+        .map(|(name, type_name)| format!("{name}\u{1f}{type_name}"))
+        .collect::<Vec<_>>()
+        .join("\u{1e}");
+    format!("{CTE_UNION}{table}\u{1d}{}\u{1d}{ctes}", u8::from(reads_table))
+}
+
+/// What an `encode_cte_union` name stands for.
+pub struct CteUnion<'a> {
+    pub table: &'a str,
+    pub reads_table: bool,
+    /// `(cte name, type it writes)`.
+    pub ctes: Vec<(&'a str, &'a str)>,
+}
+
+/// The parts of an `encode_cte_union` name; `None` for any other name.
+pub fn parse_cte_union(name: &str) -> Option<CteUnion<'_>> {
+    let mut parts = name.strip_prefix(CTE_UNION)?.split('\u{1d}');
+    let table = parts.next()?;
+    let reads_table = parts.next()? == "1";
+    let ctes = parts
+        .next()?
+        .split('\u{1e}')
+        .filter_map(|entry| entry.split_once('\u{1f}'))
+        .collect();
+    Some(CteUnion {
+        table,
+        reads_table,
+        ctes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -308,22 +308,67 @@ fn module_of(type_name: &str) -> &str {
     type_name.split("::").next().unwrap_or("public")
 }
 
+fn cte_ref(cte_name: &str) -> String {
+    // A binding that reads a loop variable holds one value per iteration,
+    // all of them in the one CTE. A read of it belongs to the iteration
+    // in scope here, which is the key it carries.
+    match correlated_cte_iterator(cte_name) {
+        Some(iterator) => format!(
+            "(SELECT * FROM {} WHERE {}.{} = {}.\"v\")",
+            qi(cte_name),
+            qi(cte_name),
+            qi(&binding_outer_key(cte_name)),
+            qi(&iterator),
+        ),
+        None => qi(cte_name),
+    }
+}
+
+/// The rows several of the statement's own DML CTEs wrote, and the table's
+/// own when `reads_table` is set — see `crate::ir::encode_cte_union`. A row a
+/// CTE updated is read from the CTE only, not again in its old form.
+fn cte_union_ref(src: &IrSource, table: &str, reads_table: bool, ctes: &[(&str, &str)]) -> String {
+    let base = IrSource {
+        table: table.to_string(),
+        ..src.clone()
+    };
+    let fanout = source_fanout(&base);
+    let mut branches: Vec<String> = ctes
+        .iter()
+        .map(|(name, type_name)| match &fanout {
+            Some(f) => format!(
+                "SELECT {}::text AS \"__type__\", {} FROM {}",
+                sql_str(type_name),
+                f.columns.iter().map(|c| qi(c)).collect::<Vec<_>>().join(", "),
+                cte_ref(name),
+            ),
+            None => format!("SELECT * FROM {}", cte_ref(name)),
+        })
+        .collect();
+    if reads_table {
+        let written = ctes
+            .iter()
+            .map(|(name, _)| format!("SELECT \"id\" FROM {}", cte_ref(name)))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        branches.insert(
+            0,
+            format!(
+                "SELECT * FROM {} AS \"_b\" WHERE \"_b\".\"id\" NOT IN ({written})",
+                source_ref(&base)
+            ),
+        );
+    }
+    format!("({})", branches.join("\nUNION ALL\n"))
+}
+
 fn source_ref(src: &IrSource) -> String {
     // "@cte:name" sentinel: the source is a WITH-clause CTE, not a real table.
     if let Some(cte_name) = src.table.strip_prefix("@cte:") {
-        // A binding that reads a loop variable holds one value per iteration,
-        // all of them in the one CTE. A read of it belongs to the iteration
-        // in scope here, which is the key it carries.
-        return match correlated_cte_iterator(cte_name) {
-            Some(iterator) => format!(
-                "(SELECT * FROM {} WHERE {}.{} = {}.\"v\")",
-                qi(cte_name),
-                qi(cte_name),
-                qi(&binding_outer_key(cte_name)),
-                qi(&iterator),
-            ),
-            None => qi(cte_name),
-        };
+        return cte_ref(cte_name);
+    }
+    if let Some(union) = crate::ir::parse_cte_union(&src.table) {
+        return cte_union_ref(src, union.table, union.reads_table, &union.ctes);
     }
     // "@row:NEW" sentinel: a trigger's own row.
     if let Some(row) = src.table.strip_prefix("@row:") {
@@ -2107,7 +2152,7 @@ fn emit_ml_append_cte(mutation: &IrMultiLinkMutation, ids_name: &str, ids_alias:
     // laterally; a bare CTE name cannot take LATERAL.
     let lateral = if vals_ref.starts_with('(') { "LATERAL " } else { "" };
     let ins = format!(
-        "INSERT INTO {} ({}, {}{})\nSELECT {}.\"id\", \"_v\".\"id\"{} FROM \"{}\" AS {} CROSS JOIN {}{} AS \"_v\"\n{}\nRETURNING {}, {}",
+        "INSERT INTO {} ({}, {}{})\nSELECT {}.\"id\", \"_v\".\"id\"{} FROM \"{}\" AS {} CROSS JOIN {}{} AS \"_v\"\n{}\nRETURNING *",
         qn(&mutation.module, &mutation.junction_table),
         qi(&mutation.source_col),
         qi(&mutation.target_col),
@@ -2119,8 +2164,6 @@ fn emit_ml_append_cte(mutation: &IrMultiLinkMutation, ids_name: &str, ids_alias:
         lateral,
         vals_ref,
         conflict_clause,
-        qi(&mutation.source_col),
-        qi(&mutation.target_col),
     );
     format!("\"{}\" AS (\n{}\n)", cte_name, ins)
 }
@@ -7571,6 +7614,64 @@ mod tests {
     }
 
     #[test]
+    fn test_reading_back_several_nested_inserts_within_their_own_statement() {
+        let out = compile_and_emit_with(
+            "SELECT (INSERT Person { name := $n, posts := { (INSERT Post { title := 'a' }), (INSERT Post { title := 'b' }) } }) \
+             { id, posts: { title } }",
+            &make_schema(),
+        );
+        assert!(
+            out.sql.contains(
+                "INNER JOIN (SELECT * FROM \"_nested_dml_0\"\nUNION ALL\nSELECT * FROM \"_nested_dml_1\") AS"
+            ),
+            "the targets come from every nested insert's CTE:\n{}",
+            out.sql
+        );
+    }
+
+    #[test]
+    fn test_reading_back_nested_inserts_beside_existing_targets() {
+        let out = compile_and_emit_with(
+            "SELECT (INSERT Person { name := $n, posts := { (INSERT Post { title := 'a' }), (SELECT Post FILTER .title = 'x') } }) \
+             { id, posts: { title } }",
+            &make_schema(),
+        );
+        assert!(
+            out.sql.contains(
+                "(SELECT * FROM \"public\".\"Post\" AS \"_b\" WHERE \"_b\".\"id\" NOT IN (SELECT \"id\" FROM \"_nested_dml_0\")\nUNION ALL\nSELECT * FROM \"_nested_dml_0\")"
+            ),
+            "existing targets from the table, inserted ones from their CTE:\n{}",
+            out.sql
+        );
+    }
+
+    #[test]
+    fn test_reading_back_nested_inserts_through_a_through_type() {
+        let one = compile_and_emit_with(
+            "SELECT (INSERT Person { name := $n, friends := (INSERT Person { name := 'a' }) }) { id, friends: { name } }",
+            &make_schema_with_through(),
+        );
+        assert!(
+            one.sql
+                .contains("FROM \"_dml__ml_add_0\" AS \"jt\"\n    INNER JOIN \"_nested_dml_0\" AS"),
+            "the through rows and the target come from their CTEs:\n{}",
+            one.sql
+        );
+        let two = compile_and_emit_with(
+            "SELECT (INSERT Person { name := $n, friends := { (INSERT Person { name := 'a' }), (INSERT Person { name := 'b' }) } }) \
+             { id, friends: { name } }",
+            &make_schema_with_through(),
+        );
+        assert!(
+            two.sql.contains(
+                "FROM \"_dml__ml_add_0\" AS \"jt\"\n    INNER JOIN (SELECT * FROM \"_nested_dml_0\"\nUNION ALL\nSELECT * FROM \"_nested_dml_1\") AS"
+            ),
+            "the through rows and the targets come from their CTEs:\n{}",
+            two.sql
+        );
+    }
+
+    #[test]
     fn test_reading_back_a_nested_insert_through_its_own_statement() {
         let out = compile_and_emit_with(
             "SELECT (INSERT Person { name := $n, posts := (INSERT Post { title := $t }) }) { id, posts: { title } }",
@@ -10544,6 +10645,7 @@ mod tests {
     /// The order check is a safety net for every emitter that assembles a
     /// WITH clause, so it has to actually catch one.
     #[test]
+    #[cfg(debug_assertions)]
     fn test_the_cte_order_check_catches_a_forward_reference() {
         let bad = "WITH \"b\" AS (\n SELECT * FROM \"a\"\n),\n\"a\" AS (\n SELECT 1\n)\nSELECT 1";
         assert!(
@@ -10603,6 +10705,7 @@ mod tests {
     /// named after a module reads that module's tables before it is defined,
     /// and those reads are not reads of the binding.
     #[test]
+    #[cfg(debug_assertions)]
     fn test_the_cte_order_check_ignores_a_module_sharing_a_bindings_name() {
         let sql = "WITH \"owner\" AS (\n SELECT * FROM \"account\".\"Individual\"\n),\n\"account\" AS (\n \
                    INSERT INTO \"account\".\"Organization\" DEFAULT VALUES RETURNING *\n)\nSELECT * FROM \"account\"";

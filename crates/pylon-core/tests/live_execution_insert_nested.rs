@@ -307,3 +307,141 @@ async fn insert_multilink_value_from_a_nested_insert_links_only_the_row_it_wrote
         "only the row the statement wrote may be linked"
     );
 }
+
+/// The names in a `members: { name }` set read off the first row at `index`.
+fn member_names(row: &DecodedValue, index: usize) -> HashSet<String> {
+    as_array(field(row, index))
+        .iter()
+        .map(|m| as_str(field(m, 2)).to_string())
+        .collect()
+}
+
+fn names(of: &[&str]) -> HashSet<String> {
+    of.iter().map(|s| s.to_string()).collect()
+}
+
+/// Inserts a team whose `members` are `value` and checks both what the
+/// statement returns and what a later read finds.
+async fn assert_members_returned(
+    pool: &pylon_pgcon::PgPool,
+    sd: &SchemaDescriptor,
+    module: &str,
+    value: &str,
+    expected: &[&str],
+) {
+    // Postgres shows no statement's CTE writes to the rest of it, so a shape
+    // reading the link back off the tables found none of the nested inserts.
+    let returned = rows_of(
+        pool,
+        sd,
+        &format!(
+            "select (insert {module}::Team {{ name := 'Alpha', members := {value} }}) {{ name, members: {{ name }} }}"
+        ),
+    )
+    .await;
+    assert_eq!(returned.len(), 1);
+    assert_eq!(member_names(&returned[0], 3), names(expected), "returned by the insert");
+
+    let stored = rows_of(
+        pool,
+        sd,
+        &format!("select {module}::Team {{ members: {{ name }} }} filter .name = 'Alpha'"),
+    )
+    .await;
+    assert_eq!(member_names(&stored[0], 2), names(expected), "read back afterwards");
+}
+
+fn team_schema(module: &str, members: pylon_core::schema::MultiLinkDescriptor) -> SchemaDescriptor {
+    let person = ty("Person", module, vec![id_prop(), text_prop("name")]);
+    let mut team = ty("Team", module, vec![id_prop(), text_prop("name")]);
+    team.multilinks = vec![members];
+    SchemaDescriptor {
+        types: vec![person, team],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres via PYLON_PGCON_TEST_DSN"]
+async fn insert_returns_every_nested_insert_of_a_multilink() {
+    let module = unique_module("live_insert_ml_returns");
+    let sd = team_schema(&module, multilink("members", &format!("{module}::Person")));
+    let pool = test_pool().await;
+    bootstrap(&pool, &sd).await;
+
+    assert_members_returned(
+        &pool,
+        &sd,
+        &module,
+        &format!("{{ (insert {module}::Person {{ name := 'Ann' }}), (insert {module}::Person {{ name := 'Ben' }}), (insert {module}::Person {{ name := 'Cy' }}) }}"),
+        &["Ann", "Ben", "Cy"],
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres via PYLON_PGCON_TEST_DSN"]
+async fn insert_returns_nested_inserts_beside_existing_multilink_targets() {
+    let module = unique_module("live_insert_ml_returns_mixed");
+    let sd = team_schema(&module, multilink("members", &format!("{module}::Person")));
+    let pool = test_pool().await;
+    bootstrap(&pool, &sd).await;
+    exec(&pool, &sd, &format!("insert {module}::Person {{ name := 'Old' }}")).await;
+    exec(
+        &pool,
+        &sd,
+        &format!("insert {module}::Person {{ name := 'Bystander' }}"),
+    )
+    .await;
+
+    assert_members_returned(
+        &pool,
+        &sd,
+        &module,
+        &format!("{{ (insert {module}::Person {{ name := 'Ann' }}), (select {module}::Person filter .name = 'Old') }}"),
+        &["Ann", "Old"],
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres via PYLON_PGCON_TEST_DSN"]
+async fn insert_returns_every_nested_insert_of_a_multilink_with_link_properties() {
+    let module = unique_module("live_insert_ml_returns_props");
+    let mut sd = team_schema(
+        &module,
+        multilink_through(
+            "members",
+            &format!("{module}::Person"),
+            &format!("{module}::Membership"),
+        ),
+    );
+    let mut membership = ty("Membership", &module, vec![id_prop(), text_prop("role")]);
+    membership.junction = true;
+    sd.types.push(membership);
+    let pool = test_pool().await;
+    bootstrap(&pool, &sd).await;
+
+    let returned = rows_of(
+        &pool,
+        &sd,
+        &format!(
+            "select (insert {module}::Team {{ name := 'Alpha', members := {{ \
+             (insert {module}::Person {{ name := 'Ann' }}) {{ @role := 'admin' }}, \
+             (insert {module}::Person {{ name := 'Ben' }}) {{ @role := 'member' }} }} }}) \
+             {{ members: {{ name, @role }} }}"
+        ),
+    )
+    .await;
+    let roles: HashSet<(String, String)> = as_array(field(&returned[0], 2))
+        .iter()
+        .map(|m| (as_str(field(m, 2)).to_string(), as_str(field(m, 3)).to_string()))
+        .collect();
+    assert_eq!(
+        roles,
+        HashSet::from([
+            ("Ann".to_string(), "admin".to_string()),
+            ("Ben".to_string(), "member".to_string()),
+        ])
+    );
+}
