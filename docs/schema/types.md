@@ -38,6 +38,20 @@ class Post(Auditable):
 
 `Post` gets `created_at`/`updated_at` flattened directly onto its own table — `Auditable` produces no table, no view, no queryable identity at all. Constraints, indexes, and triggers declared on an abstract parent propagate the same way. An own field on the subtype shadows an inherited one of the same name.
 
+A link can still point to an abstract type, even one with no fields of its own:
+
+```python
+@pylon.abstract
+class Issueable:
+    """Something an issue can be raised about"""
+
+@pylon.type
+class Issue:
+    subject: pylon.Link[Issueable, pylon.OnDelete(pylon.Target, pylon.DeleteSource)]
+```
+
+`subject` accepts a row of any concrete type that inherits `Issueable`, however many interfaces or other types sit in between, and reading it returns that row as its concrete type (`.subject[is Document].name`, `filter .subject is Thread`). There is no table to reference, so the link has no foreign key. Instead, a trigger on `Issue` refuses an id that belongs to no descendant, and a trigger on each descendant's table carries out the `OnDelete`. When a type gains `Issueable` as an ancestor, the next migration installs its triggers.
+
 ## `@pylon.interface` — polymorphic view
 
 ```python

@@ -23,6 +23,19 @@ from the same version number.
   connection, and `pylon database dump`/`restore` passing on a failed
   `pg_dump`/`pg_restore` all looked like success to a script or CI job.
 
+### Schema
+
+* A `Link` or `MultiLink` can point to an `@pylon.abstract` type. It
+  accepts a row of any concrete type that inherits the abstract, directly
+  or through interfaces and other types in between. The generated DDL used
+  to reference the abstract's table, which doesn't exist, so the migration
+  failed to apply. Such a link now has no foreign key. A trigger on the
+  source table refuses an id that is no descendant's row, and a trigger on
+  every descendant's table carries out the link's `OnDelete`, as for a
+  link to an interface. A type that gains or loses the abstract as an
+  ancestor gets or loses its triggers in the next migration. Backlinks from
+  a descendant (`.<subject[is Issue]`) now resolve too.
+
 ### Migrations
 
 * `pylon migration squash` no longer drops the rows a migration writes. The

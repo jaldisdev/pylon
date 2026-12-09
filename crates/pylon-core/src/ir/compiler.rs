@@ -4005,15 +4005,15 @@ impl<'a> Compiler<'a> {
 
     /// Whether a link declared with `target` reaches the type named
     /// `current_qname` — directly, or because that type implements the
-    /// interface the link points at. A link to an interface accepts every
-    /// implementor, so a backlink from one is exactly as valid as a backlink
-    /// from the interface itself.
+    /// interface or abstract type the link points at. A link to either accepts
+    /// every descendant, so a backlink from one is exactly as valid as a
+    /// backlink from the target itself.
     fn link_target_reaches(&self, target: &str, current_qname: &str) -> bool {
         if target == current_qname {
             return true;
         }
         self.resolve_type(current_qname)
-            .is_ok_and(|td| td.interfaces.iter().any(|i| i == target))
+            .is_ok_and(|td| td.interfaces.iter().chain(&td.parents).any(|i| i == target))
     }
 
     /// A computed pointer visible on `td` — its own, or one declared on an

@@ -449,6 +449,10 @@ fn cache_invalidate_trigger_sql(qualified_table: &str) -> String {
 /// ("referenced relation is not a table"). Such links therefore carry no FK
 /// at all; their deletion policy is enforced by the per-implementor triggers
 /// `interface_link_trigger_infos` builds instead.
+///
+/// A plain `@pylon.abstract` type belongs here too: it has no relation of
+/// any kind, so a link to it is enforced the same way, against every
+/// concrete type that inherits it.
 pub(crate) fn polymorphic_types(schema: &SchemaDescriptor) -> HashSet<String> {
     let extended: HashSet<&str> = schema
         .types
@@ -460,7 +464,7 @@ pub(crate) fn polymorphic_types(schema: &SchemaDescriptor) -> HashSet<String> {
         .iter()
         .map(|t| format!("{}::{}", t.module, t.name))
         .zip(&schema.types)
-        .filter(|(qname, t)| (t.abstract_ && t.materialized) || extended.contains(qname.as_str()))
+        .filter(|(qname, t)| t.abstract_ || extended.contains(qname.as_str()))
         .map(|(qname, _)| qname)
         .collect()
 }
@@ -474,6 +478,15 @@ pub(crate) fn interface_implementors(schema: &SchemaDescriptor) -> HashMap<Strin
         if !t.abstract_ {
             for iface in &t.interfaces {
                 implementors.entry(iface.clone()).or_default().push(t);
+            }
+        }
+    }
+    // An abstract type's `parents` entry is taken from the whole MRO, so this
+    // reaches descendants through interfaces and concrete bases in between.
+    for t in &schema.types {
+        if !t.abstract_ && !t.junction {
+            for parent in &t.parents {
+                implementors.entry(parent.clone()).or_default().push(t);
             }
         }
     }
@@ -1179,12 +1192,100 @@ fn push_interface_link_triggers(
     }
 }
 
+/// Emits, for one pointer whose target is a plain `@pylon.abstract` type, the
+/// insert/update half of the foreign key it cannot have: the referenced id
+/// must be a row of one of `impls`. An interface's link has gone without this
+/// check since before abstract targets existed, and keeps doing so.
+///
+/// `row_key` identifies the referencing row (`id` on an owner table, `source`
+/// on a junction). A deferred check re-reads the row first, since by commit
+/// it may have been deleted or relinked since the statement that queued it.
+#[allow(clippy::too_many_arguments)]
+fn push_abstract_link_target_check(
+    owner: &TypeDescriptor,
+    referencing_table: &str,
+    column: &str,
+    row_key: &str,
+    pointer: &str,
+    target: &str,
+    on_delete: &[OnDeletePolicy],
+    impls: &[&TypeDescriptor],
+    result: &mut Vec<DeletionTriggerInfo>,
+) {
+    let module = owner.module.as_str();
+    let referencing = qn(module, referencing_table);
+    let col = qi(column);
+    let key = qi(row_key);
+    let action = policy_for(on_delete, &DeleteSide::Target).unwrap_or(&DeleteAction::Restrict);
+    let deferred = matches!(action, DeleteAction::DeferredRestrict) || needs_deferred_target_fk(on_delete);
+
+    let mut conditions = vec![format!("NEW.{col} IS NOT NULL")];
+    if deferred {
+        conditions.push(format!(
+            "EXISTS (SELECT 1 FROM {referencing} WHERE {key} = NEW.{key} AND {col} = NEW.{col})"
+        ));
+    }
+    conditions.extend(impls.iter().map(|i| {
+        format!(
+            "NOT EXISTS (SELECT 1 FROM {} WHERE id = NEW.{col})",
+            qn(&i.module, &i.table)
+        )
+    }));
+    let literal = |s: &str| s.replace('\'', "''");
+    let body = format!(
+        "    IF TG_OP = 'UPDATE' AND NEW.{col} IS NOT DISTINCT FROM OLD.{col} THEN\n\
+         \x20       RETURN NULL;\n\
+         \x20   END IF;\n\
+         \x20   IF {} THEN\n\
+         \x20       RAISE foreign_key_violation\n\
+         \x20         USING MESSAGE = 'insert or update on table \"' || TG_TABLE_NAME || '\" violates link \"{}\" to {}',\n\
+         \x20               DETAIL = format('Key ({})=(%s) is not an object of any type extending {}.', NEW.{col});\n\
+         \x20   END IF;",
+        conditions.join("\n       AND "),
+        literal(pointer),
+        literal(target),
+        literal(column),
+        literal(target),
+    );
+
+    let hash = fnv(&[referencing_table, pointer, "target_check", &body]);
+    let fname = format!("{}_{}_check_{}", owner.table, pointer, &hash[..8]);
+    let fn_qname = qn(module, &fname);
+    let deferrable = if deferred {
+        "DEFERRABLE INITIALLY DEFERRED\n"
+    } else {
+        ""
+    };
+    let ddl = format!(
+        "CREATE OR REPLACE FUNCTION {fn_qname}()\n\
+         RETURNS trigger LANGUAGE plpgsql AS $$\n\
+         BEGIN\n{body}\n    RETURN NULL;\nEND;\n$$;\n\n\
+         CREATE CONSTRAINT TRIGGER {}\n\
+         AFTER INSERT OR UPDATE OF {col} ON {referencing}\n\
+         {deferrable}FOR EACH ROW EXECUTE FUNCTION {fn_qname}();\n\n",
+        qi(&fname),
+    );
+    result.push(DeletionTriggerInfo {
+        table_module: module.to_string(),
+        table_name: referencing_table.to_string(),
+        trigger_name: fname,
+        ddl,
+    });
+}
+
 /// Target-side deletion enforcement for every link and multi-link pointing at
 /// an interface. These carry the integrity the suppressed foreign keys would
-/// otherwise have provided — see `polymorphic_types`.
+/// otherwise have provided — see `polymorphic_types`. A pointer to a plain
+/// abstract type additionally gets its target checked on write.
 fn interface_link_trigger_infos(schema: &SchemaDescriptor) -> Vec<DeletionTriggerInfo> {
     let polymorphic = polymorphic_types(schema);
     let implementors = interface_implementors(schema);
+    let abstract_targets: HashSet<String> = schema
+        .types
+        .iter()
+        .filter(|t| t.abstract_ && !t.materialized)
+        .map(|t| format!("{}::{}", t.module, t.name))
+        .collect();
     let mut result = Vec::new();
 
     for t in &schema.types {
@@ -1195,18 +1296,16 @@ fn interface_link_trigger_infos(schema: &SchemaDescriptor) -> Vec<DeletionTrigge
             if !polymorphic.contains(&l.target) {
                 continue;
             }
-            let Some(impls) = implementors.get(&l.target) else {
-                continue;
-            };
+            let impls = implementors.get(&l.target).map(Vec::as_slice).unwrap_or_default();
             let via_junction = l.is_junction_backed();
-            let (referencing, column) = if via_junction {
-                (qn(&t.module, &format!("{}.{}", t.table, l.name)), "target".to_string())
+            let (referencing_table, column, row_key) = if via_junction {
+                (format!("{}.{}", t.table, l.name), "target".to_string(), "source")
             } else {
-                (qn(&t.module, &t.table), format!("{}_id", l.name))
+                (t.table.clone(), format!("{}_id", l.name), "id")
             };
             push_interface_link_triggers(
                 &t.module,
-                &referencing,
+                &qn(&t.module, &referencing_table),
                 &column,
                 &l.name,
                 &t.table,
@@ -1215,18 +1314,29 @@ fn interface_link_trigger_infos(schema: &SchemaDescriptor) -> Vec<DeletionTrigge
                 impls,
                 &mut result,
             );
+            if abstract_targets.contains(&l.target) {
+                push_abstract_link_target_check(
+                    t,
+                    &referencing_table,
+                    &column,
+                    row_key,
+                    &l.name,
+                    &l.target,
+                    &l.on_delete,
+                    impls,
+                    &mut result,
+                );
+            }
         }
         for ml in &t.multilinks {
             if !polymorphic.contains(&ml.target) {
                 continue;
             }
-            let Some(impls) = implementors.get(&ml.target) else {
-                continue;
-            };
-            let referencing = qn(&t.module, &format!("{}.{}", t.table, ml.name));
+            let impls = implementors.get(&ml.target).map(Vec::as_slice).unwrap_or_default();
+            let referencing_table = format!("{}.{}", t.table, ml.name);
             push_interface_link_triggers(
                 &t.module,
-                &referencing,
+                &qn(&t.module, &referencing_table),
                 "target",
                 &ml.name,
                 &t.table,
@@ -1235,6 +1345,19 @@ fn interface_link_trigger_infos(schema: &SchemaDescriptor) -> Vec<DeletionTrigge
                 impls,
                 &mut result,
             );
+            if abstract_targets.contains(&ml.target) {
+                push_abstract_link_target_check(
+                    t,
+                    &referencing_table,
+                    "target",
+                    "source",
+                    &ml.name,
+                    &ml.target,
+                    &ml.on_delete,
+                    impls,
+                    &mut result,
+                );
+            }
         }
     }
     result
@@ -3558,6 +3681,141 @@ mod tests {
             ddl.contains("SELECT 1 FROM \"public\".\"Session\" WHERE \"account_id\" = OLD.id"),
             "got:\n{}",
             ddl
+        );
+    }
+
+    /// `Issueable` as a plain abstract with no table, inherited through the
+    /// `Artifact` interface by `Document` and directly by `Thread`; `Issue`
+    /// links to it (`DeleteSource`) and to the `Artifact` interface (`Allow`).
+    /// `Note` inherits nothing.
+    fn abstract_target_schema() -> SchemaDescriptor {
+        let mut schema = interface_schema(vec![]);
+        schema.types.clear();
+        let issueable = "default::Issueable".to_string();
+        let mut bare = |name: &str, parents: Vec<String>, interfaces: Vec<String>, abstract_, materialized| {
+            let mut t = referencing_type(name, vec![], vec![]);
+            t.parents = parents;
+            t.interfaces = interfaces;
+            t.abstract_ = abstract_;
+            t.materialized = materialized;
+            schema.types.push(t);
+        };
+        bare("Issueable", vec![], vec![], true, false);
+        bare("Artifact", vec![issueable.clone()], vec![], true, true);
+        bare(
+            "Document",
+            vec![issueable.clone()],
+            vec!["default::Artifact".into()],
+            false,
+            false,
+        );
+        bare("Thread", vec![issueable], vec![], false, false);
+        bare("Note", vec![], vec![], false, false);
+        let mut subject = link_to_account(
+            "subject",
+            vec![OnDeletePolicy {
+                side: DeleteSide::Target,
+                action: DeleteAction::DeleteSource,
+            }],
+            None,
+        );
+        subject.target = "default::Issueable".into();
+        let mut artifact = link_to_account(
+            "artifact",
+            vec![OnDeletePolicy {
+                side: DeleteSide::Target,
+                action: DeleteAction::Allow,
+            }],
+            None,
+        );
+        artifact.target = "default::Artifact".into();
+        schema
+            .types
+            .push(referencing_type("Issue", vec![subject, artifact], vec![]));
+        schema
+    }
+
+    #[test]
+    fn a_link_to_an_abstract_type_references_no_relation() {
+        let ddl = export_schema(&abstract_target_schema()).unwrap();
+        assert!(!ddl.contains("Issue_subject_fkey"), "got:\n{ddl}");
+        assert!(!ddl.contains("\"public\".\"Issueable\""), "got:\n{ddl}");
+    }
+
+    #[test]
+    fn a_link_to_an_abstract_type_is_enforced_on_every_descendant() {
+        let ddl = export_schema(&abstract_target_schema()).unwrap();
+        for table in ["Document", "Thread"] {
+            assert!(
+                ddl.contains(&format!("BEFORE DELETE ON \"public\".\"{table}\"")),
+                "missing inbound-link trigger on {table}, got:\n{ddl}"
+            );
+        }
+        assert!(!ddl.contains("BEFORE DELETE ON \"public\".\"Note\""), "got:\n{ddl}");
+        assert!(
+            ddl.contains("DELETE FROM \"public\".\"Issue\" WHERE \"subject_id\" = OLD.id;"),
+            "got:\n{ddl}"
+        );
+    }
+
+    #[test]
+    fn a_link_to_an_abstract_type_checks_its_target_on_write() {
+        let ddl = export_schema(&abstract_target_schema()).unwrap();
+        let start = ddl.find("AFTER INSERT OR UPDATE OF \"subject_id\" ON \"public\".\"Issue\"");
+        assert!(start.is_some(), "no target check on Issue, got:\n{ddl}");
+        for table in ["Document", "Thread"] {
+            assert!(
+                ddl.contains(&format!(
+                    "NOT EXISTS (SELECT 1 FROM \"public\".\"{table}\" WHERE id = NEW.\"subject_id\")"
+                )),
+                "the target check misses {table}, got:\n{ddl}"
+            );
+        }
+        assert!(!ddl.contains("FROM \"public\".\"Note\" WHERE id"), "got:\n{ddl}");
+        // The interface link beside it keeps exactly the DDL it had.
+        assert!(!ddl.contains("UPDATE OF \"artifact_id\""), "got:\n{ddl}");
+    }
+
+    #[test]
+    fn a_new_descendant_of_an_abstract_target_changes_the_target_check() {
+        let before = abstract_target_schema();
+        let mut after = before.clone();
+        after
+            .types
+            .iter_mut()
+            .find(|t| t.name == "Note")
+            .unwrap()
+            .parents
+            .push("default::Issueable".into());
+        let type_map = |s: &SchemaDescriptor| -> Vec<String> {
+            let map: HashMap<String, (&str, &str)> = s
+                .types
+                .iter()
+                .map(|t| {
+                    (
+                        format!("{}::{}", t.module, t.name),
+                        (t.module.as_str(), t.table.as_str()),
+                    )
+                })
+                .collect();
+            deletion_policy_trigger_infos(s, &map)
+                .into_iter()
+                .map(|i| format!("{}:{}", i.table_name, i.trigger_name))
+                .collect()
+        };
+        let (before, after) = (type_map(&before), type_map(&after));
+        let check = |names: &[String]| -> String {
+            names
+                .iter()
+                .find(|n| n.starts_with("Issue:Issue_subject_check_"))
+                .cloned()
+                .unwrap()
+        };
+        assert_ne!(check(&before), check(&after), "the check must widen to Note");
+        assert!(!before.iter().any(|n| n.starts_with("Note:")), "{before:?}");
+        assert!(
+            after.iter().any(|n| n.starts_with("Note:_ifl_Issue_subject_")),
+            "{after:?}"
         );
     }
 

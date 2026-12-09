@@ -765,3 +765,195 @@ async fn decimals_round_trip_through_a_numeric_column() {
         assert_eq!(as_text.amount, text);
     }
 }
+
+/// `Issueable` as a plain abstract with no relation; `Document` and `Thread`
+/// inherit it, `Note` does not; `Issue.subject` links to it with
+/// `DeleteSource`.
+fn abstract_target_schema(module: &str) -> SchemaDescriptor {
+    use pylon_core::schema::{DeleteAction, DeleteSide, LinkDescriptor, OnDeletePolicy};
+
+    let issueable = format!("{module}::Issueable");
+    let bare = |name: &str, parents: Vec<String>, abstract_: bool| {
+        let mut t = person_schema(module).types.remove(0);
+        t.name = name.into();
+        t.table = name.into();
+        t.parents = parents;
+        t.abstract_ = abstract_;
+        t.materialized = !abstract_;
+        if abstract_ {
+            t.properties.truncate(1);
+        }
+        t
+    };
+    let mut issue = bare("Issue", vec![], false);
+    issue.links.push(LinkDescriptor {
+        name: "subject".into(),
+        target: issueable.clone(),
+        nullable: true,
+        description: None,
+        default_pyql: None,
+        is_exclusive: false,
+        is_readonly: false,
+        rewrites: vec![],
+        on_delete: vec![OnDeletePolicy {
+            side: DeleteSide::Target,
+            action: DeleteAction::DeleteSource,
+        }],
+        through: None,
+    });
+    SchemaDescriptor {
+        types: vec![
+            bare("Issueable", vec![], true),
+            bare("Document", vec![issueable.clone()], false),
+            bare("Thread", vec![issueable], false),
+            bare("Note", vec![], false),
+            issue,
+        ],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres via PYLON_PGCON_TEST_DSN"]
+async fn a_link_to_an_abstract_type_reads_and_writes_every_descendant() {
+    let module = unique_module("live_client_abstract_link");
+    let client = setup(&abstract_target_schema(&module)).await;
+    let m = module.as_str();
+
+    client
+        .execute(
+            &format!(
+                "insert {m}::Issue {{ name := 'about-doc', \
+                 subject := (insert {m}::Document {{ name := 'd1' }}) }}"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let thread = client
+        .query_required_single::<Value, _>(&format!("select (insert {m}::Thread {{ name := 't1' }}) {{ id }}"), &[])
+        .await
+        .unwrap();
+    let Value::Object(thread) = thread else { panic!() };
+    let Some(Value::Uuid(thread_id)) = thread.get("id").cloned() else {
+        panic!()
+    };
+    client
+        .execute(
+            &format!(
+                "insert {m}::Issue {{ name := 'about-thread', \
+                 subject := (select detached {m}::Thread filter .id = <uuid>$id limit 1) }}"
+            ),
+            &[("id", DecodedValue::Uuid(*thread_id.as_bytes()))],
+        )
+        .await
+        .unwrap();
+
+    // Each subject decodes as its own concrete type.
+    let rows = client
+        .query::<Value, _>(
+            &format!("select {m}::Issue {{ name, subject: {{ id }} }} order by .name"),
+            &[],
+        )
+        .await
+        .unwrap();
+    let subjects: Vec<Option<String>> = rows
+        .iter()
+        .map(|r| {
+            let Value::Object(issue) = r else { panic!("{r:?}") };
+            let Some(Value::Object(subject)) = issue.get("subject") else {
+                panic!("{issue:?}")
+            };
+            subject.type_name().map(str::to_string)
+        })
+        .collect();
+    assert_eq!(
+        subjects,
+        vec![Some(format!("{m}::Document")), Some(format!("{m}::Thread"))]
+    );
+
+    let names = |rows: Vec<Value>| -> Vec<String> {
+        rows.iter()
+            .flat_map(|r| match r {
+                Value::Object(o) => match o.get("name") {
+                    Some(Value::Str(s)) => vec![s.clone()],
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .map(|i| match i {
+                            Value::Str(s) => s.clone(),
+                            other => panic!("{other:?}"),
+                        })
+                        .collect(),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let narrowed = client
+        .query::<Value, _>(
+            &format!(
+                "select {m}::Issue {{ name := .subject[is {m}::Document].name }} filter .subject is {m}::Document"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(narrowed), vec!["d1".to_string()]);
+    let back = client
+        .query::<Value, _>(
+            &format!("select {m}::Thread {{ name := .<subject[is {m}::Issue].name }}"),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(back), vec!["about-thread".to_string()]);
+
+    // Moving a subject to another descendant is an ordinary update.
+    client
+        .execute(
+            &format!(
+                "update {m}::Issue filter .name = 'about-doc' \
+                 set {{ subject := (select detached {m}::Thread filter .id = <uuid>$id limit 1) }}"
+            ),
+            &[("id", DecodedValue::Uuid(*thread_id.as_bytes()))],
+        )
+        .await
+        .unwrap();
+    let on_thread = client
+        .query::<Value, _>(
+            &format!("select {m}::Issue {{ name }} filter .subject is {m}::Thread order by .name"),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        names(on_thread),
+        vec!["about-doc".to_string(), "about-thread".to_string()]
+    );
+
+    // A row of a type that does not inherit the target is refused.
+    let refused = client
+        .execute(
+            &format!(
+                "update {m}::Issue filter .name = 'about-doc' \
+                 set {{ subject := (insert {m}::Note {{ name := 'n1' }}) }}"
+            ),
+            &[],
+        )
+        .await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("violates link \"subject\"")),
+        "{refused:?}"
+    );
+
+    // Deleting the thread deletes both issues now about it.
+    client.execute(&format!("delete {m}::Thread"), &[]).await.unwrap();
+    let left = client
+        .query::<Value, _>(&format!("select {m}::Issue {{ name }}"), &[])
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "{left:?}");
+}
