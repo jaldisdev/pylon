@@ -1883,9 +1883,14 @@ fn trigger_ddl_name(table: &str, trig: &crate::schema::TriggerDescriptor, body_s
         trig.timing.as_str(),
         trig.handler.as_str(),
         body_sql,
+        TRIGGER_HANDLER_WRAPPER,
     ]);
     format!("{table}_{}", &hash[..12])
 }
+
+/// How `user_trigger_infos` runs a compiled handler. Part of the trigger's
+/// name, so changing the wrapper replaces every existing trigger function.
+const TRIGGER_HANDLER_WRAPPER: &str = "for-loop";
 
 /// The body a trigger's name is derived from. A handler that does not
 /// compile falls back to its own text here; `user_trigger_infos` reports the
@@ -2272,10 +2277,13 @@ fn rewrite_junction_trigger_infos(schema: &SchemaDescriptor) -> Vec<DeletionTrig
 /// Every statement `query::compile` produces ends in a `RETURNING (...) AS
 /// result` (or is a bare `SELECT`) — required so a normal PyQL caller can
 /// decode a result row, but it means plpgsql refuses to run it as a bare
-/// statement ("query has no destination for result data"). The generated
-/// function declares a throwaway `record` local and appends `INTO
-/// _pylon_trigger_result` to swallow it — a non-`STRICT` `INTO` is fine
-/// with any row count (0, 1, or many), matching "fire and forget" exactly.
+/// statement ("query has no destination for result data"). Nor can it take
+/// an `INTO`: `INSERT`/`UPDATE`/`DELETE ... RETURNING ... INTO` raises "query
+/// returned more than one row" past one row, `STRICT` or not, and a handler
+/// like `for x in (...) union (insert ...)` writes several. So the generated
+/// function runs the handler as the query of an empty `FOR ... IN ... LOOP`,
+/// which takes any row-returning statement (`WITH`-prefixed or not), runs it
+/// exactly once, and accepts any number of rows.
 pub fn user_trigger_infos(schema: &SchemaDescriptor) -> Result<Vec<DeletionTriggerInfo>, PyQLError> {
     let mut result = rewrite_trigger_infos(schema)?;
     result.extend(rewrite_junction_trigger_infos(schema));
@@ -2312,7 +2320,10 @@ pub fn user_trigger_infos(schema: &SchemaDescriptor) -> Result<Vec<DeletionTrigg
                  \t_pylon_trigger_result record;\n\
                  \t{globals_arg} jsonb := nullif(current_setting('pylon.globals', true), '')::jsonb;\n\
                  BEGIN\n\
-                 {body_sql} INTO _pylon_trigger_result;\n\
+                 FOR _pylon_trigger_result IN\n\
+                 {body_sql}\n\
+                 LOOP\n\
+                 END LOOP;\n\
                  {return_stmt}\n\
                  END;\n\
                  $$;\n\n\

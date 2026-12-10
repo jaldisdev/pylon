@@ -35,6 +35,11 @@ from the same version number.
   link to an interface. A type that gains or loses the abstract as an
   ancestor gets or loses its triggers in the next migration. Backlinks from
   a descendant (`.<subject[is Issue]`) now resolve too.
+* A `Trigger` whose handler inserts, updates or deletes more than one row
+  no longer fails with "query returned more than one row" and rolls back
+  the write that fired it — e.g. `for c in (select Consumer) union (insert
+  Delivery { ... })` with more than one consumer. Every user trigger
+  function is recreated by the next migration.
 
 ### Migrations
 

@@ -727,3 +727,85 @@ async fn a_migration_replaces_a_trigger_that_reads_a_missing_type_column() {
         expected_audit_lines(&module)
     );
 }
+
+async fn deliveries_for(pool: &pylon_pgcon::PgPool, schema: &SchemaDescriptor, module: &str, name: &str) -> usize {
+    rows_of(
+        pool,
+        schema,
+        &format!("select {module}::Delivery {{ consumer }} filter .log.new_name = '{name}'"),
+    )
+    .await
+    .len()
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres via PYLON_PGCON_TEST_DSN"]
+async fn a_handler_may_write_any_number_of_rows() {
+    // The event-outbox shape: one `Log` per write, then one `Delivery` per
+    // registered `Consumer` — and an update handler touching every consumer.
+    let module = unique_module("live_trig_multirow");
+    let mut widget = ty("Widget", &module, vec![id_prop(), text_prop("name")]);
+    widget.triggers = vec![
+        trigger(
+            1, // On.Insert
+            "After",
+            &format!(
+                "with log := (insert {module}::Log {{ new_name := __new__.name }}) \
+                 for c in (select {module}::Consumer) union \
+                 (insert {module}::Delivery {{ consumer := c.name, log := log }})"
+            ),
+        ),
+        trigger(
+            2, // On.Update
+            "After",
+            &format!("update {module}::Consumer set {{ seen := __new__.name }}"),
+        ),
+    ];
+    let mut seen = text_prop("seen");
+    seen.nullable = true;
+    let consumer = ty("Consumer", &module, vec![id_prop(), text_prop("name"), seen]);
+    let mut delivery = ty("Delivery", &module, vec![id_prop(), text_prop("consumer")]);
+    delivery.links = vec![link("log", &format!("{module}::Log"))];
+    let schema = SchemaDescriptor {
+        types: vec![widget, log_type(&module), consumer, delivery],
+        ..Default::default()
+    };
+
+    let pool = test_pool().await;
+    bootstrap(&pool).await;
+    pool.batch_execute(&export_schema(&schema).unwrap()).await.unwrap();
+
+    exec(&pool, &schema, &format!("insert {module}::Widget {{ name := 'none' }}")).await;
+    assert_eq!(deliveries_for(&pool, &schema, &module, "none").await, 0);
+
+    exec(&pool, &schema, &format!("insert {module}::Consumer {{ name := 'a' }}")).await;
+    exec(&pool, &schema, &format!("insert {module}::Widget {{ name := 'one' }}")).await;
+    assert_eq!(deliveries_for(&pool, &schema, &module, "one").await, 1);
+
+    exec(&pool, &schema, &format!("insert {module}::Consumer {{ name := 'b' }}")).await;
+    exec(&pool, &schema, &format!("insert {module}::Consumer {{ name := 'c' }}")).await;
+    exec(
+        &pool,
+        &schema,
+        &format!("insert {module}::Widget {{ name := 'three' }}"),
+    )
+    .await;
+    assert_eq!(deliveries_for(&pool, &schema, &module, "three").await, 3);
+
+    let logs = rows_of(&pool, &schema, &format!("select {module}::Log")).await;
+    assert_eq!(logs.len(), 3, "the handler's `with` insert should run once per write");
+
+    exec(
+        &pool,
+        &schema,
+        &format!("update {module}::Widget filter .name = 'three' set {{ name := 'renamed' }}"),
+    )
+    .await;
+    let seen = rows_of(
+        &pool,
+        &schema,
+        &format!("select {module}::Consumer filter .seen = 'renamed'"),
+    )
+    .await;
+    assert_eq!(seen.len(), 3, "the update handler should reach every consumer");
+}
