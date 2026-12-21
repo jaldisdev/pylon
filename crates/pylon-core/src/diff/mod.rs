@@ -34,12 +34,12 @@ pub mod dump;
 pub mod indexes;
 
 pub use dump::{DbDump, diff_dumps};
-pub(crate) use indexes::exclusive_index_name;
 pub use indexes::{
     DeferredIndex, changed_deferred_indexes, changed_index_backfill_ops, deferred_indexes, index_amendment_ops,
     index_backfill_sql,
 };
-use indexes::{search_index_name, tsvector_expr, vector_index_name};
+pub(crate) use indexes::{exclusive_index_name, pointer_unique_index_name};
+use indexes::{junction_target_index_name, search_index_name, tsvector_expr, vector_index_name};
 
 // ── Live database state ────────────────────────────────────────────────────────
 
@@ -171,6 +171,64 @@ fn inherited_from_an_interface(schema: &SchemaDescriptor, td: &TypeDescriptor, p
                     || t.multilinks.iter().any(|ml| ml.name == pointer)
             })
     })
+}
+
+/// Whether an exclusive multi-link's or junction-backed link's junction table
+/// gets a unique index on `target`. Not when the link comes from an
+/// interface: its exclusivity spans every implementor's junction, which the
+/// shared constraint triggers enforce instead.
+fn junction_is_unique_on_target(schema: &SchemaDescriptor, td: &TypeDescriptor, link: &str, exclusive: bool) -> bool {
+    exclusive && !inherited_from_an_interface(schema, td, link)
+}
+
+/// One unique index over a single pointer's column.
+struct SinglePointerUnique {
+    table: String,
+    name: String,
+    column: String,
+}
+
+/// Every single-pointer unique index the schema implies for `td`: an
+/// exclusive property's or column-backed link's on the type's own table, and
+/// an exclusive junction's on its `target`. One that comes from an interface
+/// has none — a per-table index would only enforce it within one implementor,
+/// and the shared constraint triggers `interface_exclusive_trigger_infos`
+/// emits carry it instead.
+fn single_pointer_unique_indexes(schema: &SchemaDescriptor, td: &TypeDescriptor) -> Vec<SinglePointerUnique> {
+    let on_table = |column: String| SinglePointerUnique {
+        table: td.table.clone(),
+        name: indexes::pointer_unique_index_name(&td.table, &column),
+        column,
+    };
+    let mut out: Vec<SinglePointerUnique> = td
+        .properties
+        .iter()
+        .filter(|p| p.is_exclusive && !p.is_pk && !inherited_from_an_interface(schema, td, &p.name))
+        .map(|p| on_table(p.name.clone()))
+        .collect();
+    out.extend(
+        td.links
+            .iter()
+            .filter(|l| l.is_exclusive && !l.is_junction_backed() && !inherited_from_an_interface(schema, td, &l.name))
+            .map(|l| on_table(format!("{}_id", l.name))),
+    );
+    let junctions = td.multilinks.iter().map(|ml| (&ml.name, ml.is_exclusive)).chain(
+        td.links
+            .iter()
+            .filter(|l| l.is_junction_backed())
+            .map(|l| (&l.name, l.is_exclusive)),
+    );
+    for (link, exclusive) in junctions {
+        if junction_is_unique_on_target(schema, td, link, exclusive) {
+            let table = format!("{}.{}", td.table, link);
+            out.push(SinglePointerUnique {
+                name: junction_target_index_name(&table),
+                table,
+                column: "target".to_string(),
+            });
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -442,38 +500,18 @@ pub fn schema_to_db_state(schema: &SchemaDescriptor) -> DbState {
         }
 
         // Unique indexes from exclusive properties and links (Postgres auto-names them).
-        let mut indexes: Vec<DbIndex> = Vec::new();
-        for p in &td.properties {
-            // An exclusive inherited from an interface spans every
-            // implementor's table, so a per-table unique index would only
-            // enforce it within one of them; those are carried by the shared
-            // constraint triggers `interface_exclusive_trigger_infos` emits.
-            if p.is_exclusive && !p.is_pk && !inherited_from_an_interface(schema, td, &p.name) {
-                indexes.push(DbIndex {
-                    name: format!("{}_{}_key", td.table, p.name),
-                    is_unique: true,
-                    method: "btree".to_string(),
-                    columns: vec![p.name.clone()],
-                    predicate: None,
-                    key: None,
-                });
-            }
-        }
-        for l in &td.links {
-            // A junction-backed exclusive link's uniqueness is a
-            // `UNIQUE (target)` table constraint on its junction table
-            // (below), not a separate index on this table.
-            if l.is_exclusive && !l.is_junction_backed() && !inherited_from_an_interface(schema, td, &l.name) {
-                indexes.push(DbIndex {
-                    name: format!("{}_{}_id_key", td.table, l.name),
-                    is_unique: true,
-                    method: "btree".to_string(),
-                    columns: vec![format!("{}_id", l.name)],
-                    predicate: None,
-                    key: None,
-                });
-            }
-        }
+        let mut indexes: Vec<DbIndex> = single_pointer_unique_indexes(schema, td)
+            .into_iter()
+            .filter(|u| u.table == td.table)
+            .map(|u| DbIndex {
+                name: u.name,
+                is_unique: true,
+                method: "btree".to_string(),
+                columns: vec![u.column],
+                predicate: None,
+                key: None,
+            })
+            .collect();
         for (i, constraint) in td.constraints.iter().enumerate() {
             use crate::schema::TypeConstraint;
             if let TypeConstraint::Exclusive {
@@ -883,12 +921,10 @@ fn build_junction_db_table(
         });
     }
 
-    // An exclusive declared by an interface spans every implementor's
-    // junction, which the shared constraint triggers enforce instead.
     let mut indexes = Vec::new();
-    if exclusive && !inherited_from_an_interface(schema, td, name) {
+    if junction_is_unique_on_target(schema, td, name, exclusive) {
         indexes.push(DbIndex {
-            name: format!("{jt_name}_target_key"),
+            name: junction_target_index_name(&jt_name),
             is_unique: true,
             method: "btree".to_string(),
             columns: vec!["target".to_string()],

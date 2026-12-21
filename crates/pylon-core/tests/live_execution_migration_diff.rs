@@ -871,14 +871,13 @@ async fn an_exclusive_gaining_a_pointer_drops_its_old_index() {
 
 /// Installs `before` through the diff, lets `drift` rename what it built the
 /// way an older Pylon or a dumped database left it, then applies what
-/// `migration create` writes for `after`: the main diff, then the amendments.
+/// `migration create` writes for `after`.
 async fn migrate_with_drift(
     pool: &pylon_pgcon::PgPool,
     before: &SchemaDescriptor,
     after: &SchemaDescriptor,
     drift: &str,
 ) {
-    let module = &before.types[0].module;
     let steps = diff_schema_steps(before, &pylon_core::diff::DbState::default(), &HashMap::new()).unwrap();
     for step in &steps {
         for op in step.resolved_ddl(&HashMap::new()) {
@@ -886,6 +885,26 @@ async fn migrate_with_drift(
         }
     }
     pool.batch_execute(drift).await.unwrap();
+    migrate(pool, before, after).await;
+}
+
+/// Installs `before` from `export_schema`'s dump, the way a database restored
+/// from one is built, then applies what `migration create` writes for `after`.
+async fn migrate_from_export(
+    pool: &pylon_pgcon::PgPool,
+    before: &SchemaDescriptor,
+    after: &SchemaDescriptor,
+    drift: &str,
+) {
+    pool.batch_execute(&export_schema(before).unwrap()).await.unwrap();
+    pool.batch_execute(drift).await.unwrap();
+    migrate(pool, before, after).await;
+}
+
+/// What `migration create` writes for `after` over `before`, applied: the
+/// main diff, then the amendments.
+async fn migrate(pool: &pylon_pgcon::PgPool, before: &SchemaDescriptor, after: &SchemaDescriptor) {
+    let module = &before.types[0].module;
     // Only this fixture's module — every other live suite's leftover schema
     // is in a full-database diff too.
     let live = pylon_core::introspect::introspect_db_state(pool).await.unwrap();
@@ -976,6 +995,101 @@ async fn a_renumbered_exclusive_with_a_drifted_name_is_renamed() {
     let unique = tool_unique_index_defs(&pool, &module).await;
     assert_eq!(unique.len(), 1, "got {unique:?}");
     assert!(unique[0].contains("\"Tool_account_name_0_key\""), "got {unique:?}");
+
+    pool.batch_execute(&format!("DROP SCHEMA IF EXISTS \"{module}\" CASCADE;"))
+        .await
+        .unwrap();
+}
+
+/// Every unique index on `module.table` other than its primary key.
+async fn unique_index_defs(pool: &pylon_pgcon::PgPool, module: &str, table: &str) -> Vec<String> {
+    let rows = pool
+        .query_typed(
+            &format!(
+                "SELECT (indexdef)::text FROM pg_indexes \
+                 WHERE schemaname = '{module}' AND tablename = '{table}' \
+                 AND indexdef LIKE 'CREATE UNIQUE%' AND indexname NOT LIKE '%\\_pkey' ORDER BY indexname"
+            ),
+            &[],
+            &ExtensionOids::default(),
+        )
+        .await
+        .unwrap();
+    rows.iter()
+        .map(|row| match row {
+            DecodedValue::Str(s) => s.clone(),
+            other => panic!("expected an index definition, got {other:?}"),
+        })
+        .collect()
+}
+
+/// Removing `Exclusive` from a property left its unique index enforcing a
+/// uniqueness nothing declared. This database was restored from a dump old
+/// enough that Postgres named the index itself.
+#[tokio::test]
+#[ignore = "requires a live Postgres via PYLON_PGCON_TEST_DSN"]
+async fn a_property_no_longer_exclusive_drops_its_unique_index() {
+    let module = unique_module("live_migdiff_propexcl");
+    let mut before = widened_exclusive_schema(&module, &["installation", "name"]);
+    before.types[0].properties[1].is_exclusive = true;
+    let after = widened_exclusive_schema(&module, &["installation", "name"]);
+
+    let pool = test_pool().await;
+    pool.batch_execute(&pylon_core::stdlib::export_stdlib()).await.unwrap();
+    migrate_from_export(
+        &pool,
+        &before,
+        &after,
+        &format!(r#"ALTER INDEX "{module}"."Tool_installation_key" RENAME TO "Tool_installation_idx";"#),
+    )
+    .await;
+
+    let unique = unique_index_defs(&pool, &module, "Tool").await;
+    assert_eq!(
+        unique.len(),
+        1,
+        "only the composite exclusive is declared, got {unique:?}"
+    );
+    assert!(unique[0].contains("Tool_installation_name_0_key"), "got {unique:?}");
+
+    pool.batch_execute(&format!("DROP SCHEMA IF EXISTS \"{module}\" CASCADE;"))
+        .await
+        .unwrap();
+}
+
+/// A dumped junction table carries its `target` uniqueness as an inline
+/// `UNIQUE (target)` constraint, which `DROP INDEX` refuses to touch.
+#[tokio::test]
+#[ignore = "requires a live Postgres via PYLON_PGCON_TEST_DSN"]
+async fn a_multilink_no_longer_exclusive_drops_its_junction_constraint() {
+    let module = unique_module("live_migdiff_mlexcl");
+    let related = |exclusive: bool| pylon_core::schema::MultiLinkDescriptor {
+        name: "related".into(),
+        target: format!("{module}::Tool"),
+        through: None,
+        nullable: true,
+        description: None,
+        default_pyql: None,
+        on_delete: vec![],
+        is_exclusive: exclusive,
+    };
+    let mut before = widened_exclusive_schema(&module, &["installation", "name"]);
+    before.types[0].multilinks = vec![related(true)];
+    let mut after = before.clone();
+    after.types[0].multilinks = vec![related(false)];
+
+    let pool = test_pool().await;
+    pool.batch_execute(&pylon_core::stdlib::export_stdlib()).await.unwrap();
+    pool.batch_execute(&export_schema(&before).unwrap()).await.unwrap();
+    assert_eq!(
+        unique_index_defs(&pool, &module, "Tool.related").await.len(),
+        1,
+        "the dump should make the junction unique on target to begin with"
+    );
+    migrate(&pool, &before, &after).await;
+
+    let unique = unique_index_defs(&pool, &module, "Tool.related").await;
+    assert!(unique.is_empty(), "nothing declares it any more, got {unique:?}");
 
     pool.batch_execute(&format!("DROP SCHEMA IF EXISTS \"{module}\" CASCADE;"))
         .await

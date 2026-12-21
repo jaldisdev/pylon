@@ -1564,7 +1564,12 @@ fn emit_unique_indexes(schema: &SchemaDescriptor, out: &mut String) {
 
         for p in &t.properties {
             if p.is_exclusive && !p.is_pk {
-                out.push_str(&format!("CREATE UNIQUE INDEX ON {} ({});\n", qname, qi(&p.name),));
+                out.push_str(&format!(
+                    "CREATE UNIQUE INDEX {} ON {} ({});\n",
+                    qi(&crate::diff::pointer_unique_index_name(&t.table, &p.name)),
+                    qname,
+                    qi(&p.name),
+                ));
                 emitted = true;
             }
         }
@@ -1573,10 +1578,12 @@ fn emit_unique_indexes(schema: &SchemaDescriptor, out: &mut String) {
             // index — its uniqueness is a `UNIQUE (target)` constraint on
             // the junction table itself, emitted by `emit_one_junction_table`.
             if l.is_exclusive && !l.is_junction_backed() {
+                let column = format!("{}_id", l.name);
                 out.push_str(&format!(
-                    "CREATE UNIQUE INDEX ON {} ({});\n",
+                    "CREATE UNIQUE INDEX {} ON {} ({});\n",
+                    qi(&crate::diff::pointer_unique_index_name(&t.table, &column)),
                     qname,
-                    qi(&format!("{}_id", l.name)),
+                    qi(&column),
                 ));
                 emitted = true;
             }
@@ -4653,11 +4660,11 @@ mod tests {
         let ddl = export_schema(&schema).unwrap();
 
         assert!(
-            ddl.contains("CREATE UNIQUE INDEX ON \"public\".\"Individual\" (\"email\")"),
+            ddl.contains("CREATE UNIQUE INDEX \"Individual_email_key\" ON \"public\".\"Individual\" (\"email\")"),
             "got:\n{ddl}"
         );
         assert!(
-            ddl.contains("CREATE UNIQUE INDEX ON \"public\".\"Organization\" (\"email\")"),
+            ddl.contains("CREATE UNIQUE INDEX \"Organization_email_key\" ON \"public\".\"Organization\" (\"email\")"),
             "got:\n{ddl}"
         );
 
@@ -5139,10 +5146,7 @@ mod tests {
             ddl.contains("UNIQUE (target)"),
             "exclusive single link must also be unique on the target side, got:\n{ddl}"
         );
-        assert!(
-            !ddl.contains("CREATE UNIQUE INDEX ON \"public\".\"Person\" (\"spouse_id\")"),
-            "got:\n{ddl}"
-        );
+        assert!(!ddl.contains("(\"spouse_id\")"), "got:\n{ddl}");
     }
 
     // ── @pylon.signal capture triggers ──────────────────────────────────────────

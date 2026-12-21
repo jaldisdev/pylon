@@ -17,10 +17,21 @@ from the same version number.
   an older name — an earlier position's, or the auto-name of a dumped
   schema — has it found when the migration is applied, by its columns, and
   renamed first; a unique index with a name Pylon never generates is left
-  alone. A database that removed or changed an `Exclusive` on an earlier
-  version may still hold the old unique index, which no migration will
-  drop: look for unique indexes named `<Type>_<pointers>_<n>_key` that no
-  `Exclusive` declares, and drop them by hand.
+  alone.
+* A property, link or multi-link that is no longer exclusive has its
+  unique index dropped too, as has one that now comes from an interface,
+  whose triggers enforce it across every implementor. The index used to
+  stay behind and go on enforcing a uniqueness nothing declared. A junction
+  table built from `pylon.schema.export()`'s DDL carries this uniqueness as
+  a `UNIQUE (target)` constraint, which is dropped along with it.
+  `pylon.schema.export()` now names an exclusive property's and link's
+  unique index the way a migration does, instead of leaving Postgres to
+  name it.
+* A database that made any of these changes on an earlier version may
+  still hold the old unique index, which no migration will drop. Look for
+  unique indexes named `<Type>_<pointers>_<n>_key`, `<Type>_<pointer>_key`
+  or `<Type>.<link>_target_key` that nothing declares, and drop them by
+  hand.
 
 ## 0.13.0 — 2026-12-10
 

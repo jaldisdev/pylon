@@ -74,7 +74,7 @@ fn sql_str(s: &str) -> String {
 //
 // Every index Pylon names, it names here — the create path, the drop path,
 // `schema_to_db_state`'s baseline and `export_schema`'s DDL dump all read one
-// of the four functions below. Two paths naming the same index differently
+// of the six functions below. Two paths naming the same index differently
 // is not a cosmetic problem: the diff settles an index with a key by *name*,
 // so a second opinion reads as a second index and gets created alongside the
 // first. (`export_schema` used to leave plain indexes unnamed, letting
@@ -105,6 +105,18 @@ pub(crate) fn search_index_name(table: &str, index_name: Option<&str>) -> String
 /// position in the type's declaration list goes in the name as well.
 pub(crate) fn exclusive_index_name(table: &str, pointers: &[String], position: usize) -> String {
     super::capped_index_name(format!("{table}_{}_{position}_key", pointers.join("_")))
+}
+
+/// The unique index of an exclusive property, or of a column-backed exclusive
+/// link given its key column (`{link}_id`), on `table`.
+pub(crate) fn pointer_unique_index_name(table: &str, column: &str) -> String {
+    super::capped_index_name(format!("{table}_{column}_key"))
+}
+
+/// The unique index on `target` of an exclusive multi-link's or junction-
+/// backed link's junction table.
+pub(crate) fn junction_target_index_name(junction_table: &str) -> String {
+    super::capped_index_name(format!("{junction_table}_target_key"))
 }
 
 /// The name of one plain `Index` on `table`. An expression index has no
@@ -398,17 +410,25 @@ fn claimed_index_names(
     for (schema, t) in [(previous, prev_td), (target, td)] {
         names.extend(exclusive_indexes(schema, t).into_iter().map(|(_, name, _)| name));
         names.extend(plain_indexes(schema, t).into_iter().map(|(name, _)| name));
+        // Every exclusive pointer's name, inherited from an interface or not:
+        // claiming too many only makes the lookup more careful.
         names.extend(
             t.properties
                 .iter()
                 .filter(|p| p.is_exclusive)
-                .map(|p| format!("{}_{}_key", t.table, p.name)),
+                .map(|p| pointer_unique_index_name(&t.table, &p.name)),
         );
+        for l in t.links.iter().filter(|l| l.is_exclusive) {
+            names.push(match l.is_junction_backed() {
+                true => junction_target_index_name(&format!("{}.{}", t.table, l.name)),
+                false => pointer_unique_index_name(&t.table, &format!("{}_id", l.name)),
+            });
+        }
         names.extend(
-            t.links
+            t.multilinks
                 .iter()
-                .filter(|l| l.is_exclusive)
-                .map(|l| format!("{}_{}_id_key", t.table, l.name)),
+                .filter(|ml| ml.is_exclusive)
+                .map(|ml| junction_target_index_name(&format!("{}.{}", t.table, ml.name))),
         );
     }
     let mut names: Vec<String> = names.into_iter().map(super::capped_index_name).collect();
@@ -461,6 +481,24 @@ fn adopt_exclusive_index_sql(
         prefix = sql_str(&prefix),
         module = sql_str(module),
         name_lit = sql_str(&name),
+    )
+}
+
+/// A `DO` block dropping the constraint that owns index `name` on
+/// `module.table`, if one does. `DROP INDEX` refuses an index a constraint
+/// owns, and an exported junction table carries its `target` uniqueness as
+/// an inline `UNIQUE (target)` — the migration diff, as a plain index. Going
+/// with the constraint takes the index along, leaving the `DROP INDEX` that
+/// follows nothing to do.
+fn release_owning_constraint_sql(module: &str, table: &str, name: &str) -> String {
+    let qtable = sql_str(&qn(module, table));
+    format!(
+        "DO $pylon$ DECLARE owner text; BEGIN \
+         SELECT conname INTO owner FROM pg_constraint \
+         WHERE conrelid = to_regclass({qtable}) AND conindid = to_regclass({qname}); \
+         IF owner IS NOT NULL THEN EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', {qtable}, owner); END IF; \
+         END $pylon$;",
+        qname = sql_str(&qn(module, &super::capped_index_name(name.to_string()))),
     )
 }
 
@@ -788,6 +826,59 @@ pub fn index_amendment_ops(
             });
         }
 
+        // ── Single-pointer unique indexes ────────────────────────────────
+        // An exclusive property's or link's, and an exclusive junction's on
+        // `target`. The main diff only ever creates these, so one the schema
+        // stopped implying — the `Exclusive` removed, or the pointer now
+        // coming from an interface whose triggers enforce it across every
+        // implementor — stayed, enforcing a uniqueness nothing declares.
+        // Their names carry no position, so the name pairs them.
+        //
+        // Only while the column or junction table is still there: dropping
+        // either takes the index with it.
+        let now_single = super::single_pointer_unique_indexes(target, td);
+        let target_columns: Vec<String> = td
+            .properties
+            .iter()
+            .map(|p| p.name.clone())
+            .chain(
+                td.links
+                    .iter()
+                    .filter(|l| !l.is_junction_backed())
+                    .map(|l| format!("{}_id", l.name)),
+            )
+            .collect();
+        let target_junctions: Vec<String> = td
+            .multilinks
+            .iter()
+            .map(|ml| &ml.name)
+            .chain(td.links.iter().filter(|l| l.is_junction_backed()).map(|l| &l.name))
+            .map(|link| format!("{}.{}", td.table, link))
+            .collect();
+        let gone: Vec<_> = super::single_pointer_unique_indexes(previous, prev_td)
+            .into_iter()
+            .filter(|u| !now_single.iter().any(|n| n.table == u.table && n.name == u.name))
+            .filter(|u| match u.table == td.table {
+                true => target_columns.contains(&u.column),
+                false => target_junctions.contains(&u.table),
+            })
+            .collect();
+        if !gone.is_empty() {
+            let claimed = claimed_index_names(previous, prev_td, target, td);
+            for u in gone {
+                ops.push(tx(adopt_exclusive_index_sql(
+                    &td.module,
+                    &u.table,
+                    &u.name,
+                    std::slice::from_ref(&u.column),
+                    false,
+                    &claimed,
+                )));
+                ops.push(tx(release_owning_constraint_sql(&td.module, &u.table, &u.name)));
+                ops.push(drop_index(&u.name));
+            }
+        }
+
         // ── Vector indexes ───────────────────────────────────────────────
         for vi in &td.vector_indexes {
             let Some(prev_vi) = prev_td.vector_indexes.iter().find(|v| v.index_name == vi.index_name) else {
@@ -844,8 +935,8 @@ pub fn index_amendment_ops(
 mod tests {
     use super::*;
     use crate::schema::{
-        LinkDescriptor, PropertyDescriptor, SearchIndexDescriptor, SearchPointerDescriptor, SearchWeight,
-        TypeDescriptor, VectorIndexDescriptor,
+        LinkDescriptor, MultiLinkDescriptor, PropertyDescriptor, SearchIndexDescriptor, SearchPointerDescriptor,
+        SearchWeight, TypeDescriptor, VectorIndexDescriptor,
     };
 
     /// A bare concrete type in `default`. No properties: nothing in this
@@ -1590,6 +1681,102 @@ mod tests {
             sql[1].starts_with(r#"CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "Tool_a_b_0_key""#)
                 && sql[1].contains(r#""c""#),
             "got: {sql:?}"
+        );
+    }
+
+    fn exclusive_prop(t: &mut TypeDescriptor, name: &str, exclusive: bool) {
+        t.properties.iter_mut().find(|p| p.name == name).unwrap().is_exclusive = exclusive;
+    }
+
+    fn multilink(name: &str, exclusive: bool) -> MultiLinkDescriptor {
+        MultiLinkDescriptor {
+            name: name.into(),
+            target: "default::Tag".into(),
+            through: None,
+            nullable: true,
+            description: None,
+            default_pyql: None,
+            on_delete: vec![],
+            is_exclusive: exclusive,
+        }
+    }
+
+    #[test]
+    fn a_property_no_longer_exclusive_drops_its_unique_index() {
+        let mut before = with_exclusives(vec![]);
+        exclusive_prop(&mut before, "a", true);
+        let after = with_exclusives(vec![]);
+        let sql = amend_all(before, after);
+        assert_eq!(sql.len(), 3, "got: {sql:?}");
+        assert!(
+            sql[0].starts_with("DO $pylon$") && sql[0].contains("ARRAY['a']::text[]"),
+            "a database built from the dump holds it as `Tool_a_idx`: {}",
+            sql[0]
+        );
+        assert!(sql[1].contains("DROP CONSTRAINT"), "{}", sql[1]);
+        assert_eq!(sql[2], r#"DROP INDEX CONCURRENTLY IF EXISTS "public"."Tool_a_key";"#);
+    }
+
+    #[test]
+    fn a_removed_exclusive_property_leaves_nothing_to_drop() {
+        let mut before = with_exclusives(vec![]);
+        exclusive_prop(&mut before, "a", true);
+        let mut after = with_exclusives(vec![]);
+        after.properties.retain(|p| p.name != "a");
+        assert!(
+            amend_all(before, after).is_empty(),
+            "dropping the column takes its index along"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_exclusive_property_amends_nothing() {
+        let mut t = with_exclusives(vec![]);
+        exclusive_prop(&mut t, "a", true);
+        assert!(amend_all(t.clone(), t).is_empty());
+    }
+
+    #[test]
+    fn a_multilink_no_longer_exclusive_drops_its_junction_target_index() {
+        let mut before = with_exclusives(vec![]);
+        before.multilinks = vec![multilink("tags", true)];
+        let mut after = with_exclusives(vec![]);
+        after.multilinks = vec![multilink("tags", false)];
+        let sql = amend(before, after);
+        assert_eq!(
+            sql,
+            vec![r#"DROP INDEX CONCURRENTLY IF EXISTS "public"."Tool.tags_target_key";"#]
+        );
+    }
+
+    #[test]
+    fn a_multilink_now_from_an_interface_drops_its_per_table_index() {
+        let mut before = with_exclusives(vec![]);
+        before.multilinks = vec![multilink("tags", true)];
+        let mut after = before.clone();
+        after.interfaces = vec!["default::Tagged".into()];
+        let mut iface = td("Tagged");
+        iface.abstract_ = true;
+        iface.multilinks = vec![multilink("tags", true)];
+
+        let sql: Vec<String> = index_amendment_ops(&schema(vec![iface, after]), Some(&schema(vec![before])), true)
+            .into_iter()
+            .map(|op| op.sql)
+            .collect();
+        assert!(
+            sql.iter()
+                .any(|s| s == r#"DROP INDEX CONCURRENTLY IF EXISTS "public"."Tool.tags_target_key";"#),
+            "the interface's triggers enforce it across every implementor now, got: {sql:?}"
+        );
+    }
+
+    #[test]
+    fn a_removed_multilink_leaves_nothing_to_drop() {
+        let mut before = with_exclusives(vec![]);
+        before.multilinks = vec![multilink("tags", true)];
+        assert!(
+            amend_all(before, with_exclusives(vec![])).is_empty(),
+            "dropping the junction table takes its index along"
         );
     }
 }
