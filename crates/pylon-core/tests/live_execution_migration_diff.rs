@@ -682,7 +682,9 @@ async fn a_changed_exclusive_predicate_rebuilds_its_index() {
         "and re-made from the new predicate, got {sql:?}"
     );
     assert!(
-        ops.iter().all(|op| op.non_transactional),
+        ops.iter()
+            .filter(|op| op.sql.contains("CONCURRENTLY"))
+            .all(|op| op.non_transactional),
         "CONCURRENTLY cannot run inside a transaction block"
     );
 
@@ -861,6 +863,119 @@ async fn an_exclusive_gaining_a_pointer_drops_its_old_index() {
         pool.batch_execute(&insert("acc2")).await.is_err(),
         "the widened key itself is still enforced"
     );
+
+    pool.batch_execute(&format!("DROP SCHEMA IF EXISTS \"{module}\" CASCADE;"))
+        .await
+        .unwrap();
+}
+
+/// Installs `before` through the diff, lets `drift` rename what it built the
+/// way an older Pylon or a dumped database left it, then applies what
+/// `migration create` writes for `after`: the main diff, then the amendments.
+async fn migrate_with_drift(
+    pool: &pylon_pgcon::PgPool,
+    before: &SchemaDescriptor,
+    after: &SchemaDescriptor,
+    drift: &str,
+) {
+    let module = &before.types[0].module;
+    let steps = diff_schema_steps(before, &pylon_core::diff::DbState::default(), &HashMap::new()).unwrap();
+    for step in &steps {
+        for op in step.resolved_ddl(&HashMap::new()) {
+            pool.batch_execute(&op.sql).await.unwrap();
+        }
+    }
+    pool.batch_execute(drift).await.unwrap();
+    // Only this fixture's module — every other live suite's leftover schema
+    // is in a full-database diff too.
+    let live = pylon_core::introspect::introspect_db_state(pool).await.unwrap();
+    let mut ops: Vec<String> = diff_schema_steps(after, &live, &HashMap::new())
+        .unwrap()
+        .iter()
+        .flat_map(|step| step.resolved_ddl(&HashMap::new()))
+        .map(|op| op.sql)
+        .filter(|sql| sql.contains(module.as_str()))
+        .collect();
+    ops.extend(
+        index_amendment_ops(after, Some(before), true)
+            .into_iter()
+            .map(|op| op.sql),
+    );
+    for sql in &ops {
+        pool.batch_execute(sql)
+            .await
+            .unwrap_or_else(|e| panic!("applying `{sql}` failed: {e}"));
+    }
+}
+
+/// A database dumped before `export_schema` named exclusives holds this one
+/// under Postgres's auto-name, which no revision of the schema ever gave it.
+/// The drop has to find it anyway — and leave alone a unique index someone
+/// made by hand over the same columns.
+#[tokio::test]
+#[ignore = "requires a live Postgres via PYLON_PGCON_TEST_DSN"]
+async fn a_removed_exclusive_is_dropped_under_a_drifted_name() {
+    let module = unique_module("live_migdiff_drift");
+    let before = widened_exclusive_schema(&module, &["installation", "name"]);
+    let after = widened_exclusive_schema(&module, &["installation", "account", "name"]);
+
+    let pool = test_pool().await;
+    pool.batch_execute(&pylon_core::stdlib::export_stdlib()).await.unwrap();
+    migrate_with_drift(
+        &pool,
+        &before,
+        &after,
+        &format!(
+            r#"ALTER INDEX "{module}"."Tool_installation_name_0_key" RENAME TO "Tool_installation_name_idx";
+               CREATE UNIQUE INDEX "hand_made_unique" ON "{module}"."Tool" (installation, name);"#
+        ),
+    )
+    .await;
+
+    let unique = tool_unique_index_defs(&pool, &module).await;
+    assert_eq!(unique.len(), 2, "got {unique:?}");
+    assert!(
+        unique
+            .iter()
+            .any(|d| d.contains("Tool_installation_account_name_0_key")),
+        "got {unique:?}"
+    );
+    assert!(
+        unique.iter().any(|d| d.contains("hand_made_unique")),
+        "a name nobody generated is someone's own index, got {unique:?}"
+    );
+
+    pool.batch_execute(&format!("DROP SCHEMA IF EXISTS \"{module}\" CASCADE;"))
+        .await
+        .unwrap();
+}
+
+/// A survivor renumbered before renames were emitted kept an old position's
+/// name. Renumbered again, it has to be found and given its current one.
+#[tokio::test]
+#[ignore = "requires a live Postgres via PYLON_PGCON_TEST_DSN"]
+async fn a_renumbered_exclusive_with_a_drifted_name_is_renamed() {
+    let module = unique_module("live_migdiff_renum");
+    let mut before = widened_exclusive_schema(&module, &["installation", "name"]);
+    before.types[0].constraints.push(TypeConstraint::Exclusive {
+        pointers: vec!["account".into(), "name".into()],
+        unless: None,
+    });
+    let after = widened_exclusive_schema(&module, &["account", "name"]);
+
+    let pool = test_pool().await;
+    pool.batch_execute(&pylon_core::stdlib::export_stdlib()).await.unwrap();
+    migrate_with_drift(
+        &pool,
+        &before,
+        &after,
+        &format!(r#"ALTER INDEX "{module}"."Tool_account_name_1_key" RENAME TO "Tool_account_name_4_key";"#),
+    )
+    .await;
+
+    let unique = tool_unique_index_defs(&pool, &module).await;
+    assert_eq!(unique.len(), 1, "got {unique:?}");
+    assert!(unique[0].contains("\"Tool_account_name_0_key\""), "got {unique:?}");
 
     pool.batch_execute(&format!("DROP SCHEMA IF EXISTS \"{module}\" CASCADE;"))
         .await

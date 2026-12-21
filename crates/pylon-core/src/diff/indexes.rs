@@ -385,6 +385,85 @@ fn exclusive_indexes(schema: &SchemaDescriptor, td: &TypeDescriptor) -> Vec<Excl
         .collect()
 }
 
+/// Every index name either revision gives `td`'s table, capped as the
+/// database holds it — the names an apply-time lookup must never take for a
+/// drifted exclusive's, since something else answers to them.
+fn claimed_index_names(
+    previous: &SchemaDescriptor,
+    prev_td: &TypeDescriptor,
+    target: &SchemaDescriptor,
+    td: &TypeDescriptor,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    for (schema, t) in [(previous, prev_td), (target, td)] {
+        names.extend(exclusive_indexes(schema, t).into_iter().map(|(_, name, _)| name));
+        names.extend(plain_indexes(schema, t).into_iter().map(|(name, _)| name));
+        names.extend(
+            t.properties
+                .iter()
+                .filter(|p| p.is_exclusive)
+                .map(|p| format!("{}_{}_key", t.table, p.name)),
+        );
+        names.extend(
+            t.links
+                .iter()
+                .filter(|l| l.is_exclusive)
+                .map(|l| format!("{}_{}_id_key", t.table, l.name)),
+        );
+    }
+    let mut names: Vec<String> = names.into_iter().map(super::capped_index_name).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// A `DO` block that, when `name` is missing from `module.table`, renames to
+/// it the one index that can only be this exclusive's: unique, keyed on
+/// exactly `columns` in order, partial exactly when the exclusive is, named
+/// the way Pylon or Postgres would have named it, and claimed by no current
+/// declaration. More than one such index is left alone rather than guessed
+/// between; so is one with a name nobody generated, which someone made.
+fn adopt_exclusive_index_sql(
+    module: &str,
+    table: &str,
+    name: &str,
+    columns: &[String],
+    partial: bool,
+    claimed: &[String],
+) -> String {
+    let qtable = sql_str(&qn(module, table));
+    let name = super::capped_index_name(name.to_string());
+    let array = |items: &[String]| {
+        format!(
+            "ARRAY[{}]::text[]",
+            items.iter().map(|s| sql_str(s)).collect::<Vec<_>>().join(", ")
+        )
+    };
+    let prefix = format!("{table}_");
+    format!(
+        "DO $pylon$ DECLARE found text; matches int; BEGIN \
+         IF to_regclass({qtable}) IS NULL OR to_regclass({qname}) IS NOT NULL THEN RETURN; END IF; \
+         SELECT count(*), min(c.relname::text) INTO matches, found \
+         FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+         WHERE i.indrelid = {qtable}::regclass AND i.indisunique AND NOT i.indisprimary \
+         AND i.indexprs IS NULL AND (i.indpred IS NOT NULL) = {partial} \
+         AND ARRAY(SELECT a.attname::text FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) \
+         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum ORDER BY k.ord) = {columns} \
+         AND c.relname::text <> ALL ({claimed}) \
+         AND left(c.relname::text, {prefix_len}) = {prefix} \
+         AND (c.relname::text LIKE '%\\_key' OR c.relname::text ~ '_idx[0-9]*$'); \
+         IF matches = 1 THEN EXECUTE format('ALTER INDEX %I.%I RENAME TO %I', {module}, found, {name_lit}); END IF; \
+         END $pylon$;",
+        qname = sql_str(&qn(module, &name)),
+        columns = array(columns),
+        claimed = array(claimed),
+        prefix_len = prefix.chars().count(),
+        prefix = sql_str(&prefix),
+        module = sql_str(module),
+        name_lit = sql_str(&name),
+    )
+}
+
 fn tx(sql: String) -> DiffOp {
     DiffOp {
         sql,
@@ -409,7 +488,9 @@ fn tx(sql: String) -> DiffOp {
 ///   enforcing the old rule.
 /// * A composite `Exclusive` that went away, including one replaced by an
 ///   exclusive over a different pointer list, is dropped; one renumbered by
-///   a removal in front of it is renamed to its new position's name.
+///   a removal in front of it is renamed to its new position's name. Both
+///   first look the index up when the migration is applied, in case the
+///   database holds it under a name no revision gave it.
 ///
 /// * A `Postgres`-backed search index whose pointers or weights changed.
 ///   Its column is `GENERATED ALWAYS AS (…) STORED` and Postgres offers no
@@ -605,13 +686,18 @@ pub fn index_amendment_ops(
             }
         }
 
+        // Every previous exclusive whose index this migration drops or
+        // renames, by position in `prev_ex`.
+        let mut touched: Vec<usize> = Vec::new();
+        let mut drops: Vec<&str> = Vec::new();
         let mut renames: Vec<(&str, &str)> = Vec::new();
         let mut creates: Vec<(&str, &str, &str)> = Vec::new();
         // Dropped under the name the *previous* revision gave it, which is
-        // the one the database holds.
+        // the one the database holds — or is made to hold, below.
         for (p, (_, prev_name, _)) in prev_ex.iter().enumerate() {
             if !prev_taken[p] {
-                ops.push(drop_index(prev_name));
+                touched.push(p);
+                drops.push(prev_name);
             }
         }
         for (n, (pointers, name, now)) in now_ex.iter().enumerate() {
@@ -623,11 +709,13 @@ pub fn index_amendment_ops(
             match paired[n] {
                 Some(p) if prev_ex[p].2 == *now => {
                     if prev_ex[p].1 != *name {
+                        touched.push(p);
                         renames.push((&prev_ex[p].1, name));
                     }
                 }
                 Some(p) => {
-                    ops.push(drop_index(&prev_ex[p].1));
+                    touched.push(p);
+                    drops.push(&prev_ex[p].1);
                     creates.push((name, body, predicate));
                 }
                 // A new exclusive over a pointer list some previous one also
@@ -639,6 +727,30 @@ pub fn index_amendment_ops(
                 }
                 None => {}
             }
+        }
+
+        // Before this pass renamed anything, a renumbered exclusive kept the
+        // name its old position gave it, and before `export_schema` named
+        // them, a dumped one carried Postgres's own auto-name. Either way the
+        // name below can be one this database doesn't hold. Which name it
+        // does hold differs from one database to the next, and a migration
+        // file runs on all of them, so the lookup happens when it is applied:
+        // the one index that can only be this exclusive's is renamed to the
+        // expected name first, and everything after works by name.
+        if !touched.is_empty() {
+            let claimed = claimed_index_names(previous, prev_td, target, td);
+            for &p in &touched {
+                let (pointers, prev_name, shape) = &prev_ex[p];
+                let columns: Vec<String> = pointers.iter().map(|ptr| super::pointer_column(prev_td, ptr)).collect();
+                // A shape that didn't compile had an `unless` to fail on.
+                let partial = shape.as_ref().is_none_or(|(_, predicate)| !predicate.is_empty());
+                ops.push(tx(adopt_exclusive_index_sql(
+                    &td.module, &td.table, prev_name, &columns, partial, &claimed,
+                )));
+            }
+        }
+        for name in drops {
+            ops.push(drop_index(name));
         }
 
         let rename = |from: &str, to: &str| {
@@ -732,8 +844,8 @@ pub fn index_amendment_ops(
 mod tests {
     use super::*;
     use crate::schema::{
-        PropertyDescriptor, SearchIndexDescriptor, SearchPointerDescriptor, SearchWeight, TypeDescriptor,
-        VectorIndexDescriptor,
+        LinkDescriptor, PropertyDescriptor, SearchIndexDescriptor, SearchPointerDescriptor, SearchWeight,
+        TypeDescriptor, VectorIndexDescriptor,
     };
 
     /// A bare concrete type in `default`. No properties: nothing in this
@@ -1265,11 +1377,105 @@ mod tests {
         t
     }
 
-    fn amend(before: TypeDescriptor, after: TypeDescriptor) -> Vec<String> {
+    fn amend_all(before: TypeDescriptor, after: TypeDescriptor) -> Vec<String> {
         index_amendment_ops(&schema(vec![after]), Some(&schema(vec![before])), true)
             .into_iter()
             .map(|op| op.sql)
             .collect()
+    }
+
+    /// The amendment without its apply-time name lookups, which the tests
+    /// below cover on their own.
+    fn amend(before: TypeDescriptor, after: TypeDescriptor) -> Vec<String> {
+        amend_all(before, after)
+            .into_iter()
+            .filter(|sql| !sql.starts_with("DO $pylon$"))
+            .collect()
+    }
+
+    #[test]
+    fn a_dropped_exclusive_is_first_looked_up_under_any_drifted_name() {
+        let sql = amend_all(
+            with_exclusives(vec![exclusive(&["a", "b"], None), exclusive(&["b", "c"], None)]),
+            with_exclusives(vec![exclusive(&["b", "c"], None)]),
+        );
+        assert_eq!(sql.len(), 4, "a lookup each for the drop and the rename, got: {sql:?}");
+        assert!(
+            sql[0].starts_with("DO $pylon$") && sql[1].starts_with("DO $pylon$"),
+            "got: {sql:?}"
+        );
+        assert!(
+            sql[0].contains("to_regclass('\"public\".\"Tool_a_b_0_key\"') IS NOT NULL"),
+            "{}",
+            sql[0]
+        );
+        assert!(sql[0].contains("= ARRAY['a', 'b']::text[]"), "{}", sql[0]);
+        assert!(sql[0].contains("(i.indpred IS NOT NULL) = false"), "{}", sql[0]);
+        assert!(
+            sql[0].contains("<> ALL (ARRAY['Tool_a_b_0_key', 'Tool_b_c_0_key', 'Tool_b_c_1_key']::text[])"),
+            "every name either revision gives the table is off limits: {}",
+            sql[0]
+        );
+        assert!(
+            sql[1].contains("Tool_b_c_1_key") && sql[1].contains("ARRAY['b', 'c']"),
+            "{}",
+            sql[1]
+        );
+        assert!(
+            sql[2].starts_with("DROP INDEX") && sql[3].starts_with("ALTER INDEX"),
+            "got: {sql:?}"
+        );
+    }
+
+    #[test]
+    fn a_partial_exclusive_is_looked_up_as_a_partial_index() {
+        let sql = amend_all(
+            with_exclusives(vec![exclusive(&["a", "b"], Some("exists(.ended_at)"))]),
+            with_exclusives(vec![exclusive(&["a", "b"], Some("exists(.c)"))]),
+        );
+        assert!(sql[0].contains("(i.indpred IS NOT NULL) = true"), "{}", sql[0]);
+    }
+
+    #[test]
+    fn a_link_exclusive_is_looked_up_by_its_key_column() {
+        let mut before = with_exclusives(vec![exclusive(&["owner", "b"], None)]);
+        before.links = vec![LinkDescriptor {
+            name: "owner".into(),
+            target: "default::Owner".into(),
+            nullable: false,
+            description: None,
+            default_pyql: None,
+            is_exclusive: false,
+            is_readonly: false,
+            rewrites: vec![],
+            on_delete: vec![],
+            through: None,
+        }];
+        let mut after = before.clone();
+        after.constraints = vec![];
+        let sql = amend_all(before, after);
+        assert!(sql[0].contains("ARRAY['owner_id', 'b']"), "{}", sql[0]);
+    }
+
+    #[test]
+    fn an_untouched_exclusive_needs_no_lookup() {
+        let t = with_exclusives(vec![exclusive(&["a", "b"], None)]);
+        let mut after = t.clone();
+        after.indexes = vec![plain(&["c"], false, None)];
+        assert!(
+            amend_all(t, after).iter().all(|sql| !sql.starts_with("DO $pylon$")),
+            "nothing renames or drops the exclusive, so its name doesn't matter yet"
+        );
+    }
+
+    #[test]
+    fn the_lookup_survives_being_split_into_migration_statements() {
+        let sql = amend_all(
+            with_exclusives(vec![exclusive(&["a", "b"], None)]),
+            with_exclusives(vec![]),
+        );
+        let stmts = crate::migration::split_statements(&sql[0]);
+        assert_eq!(stmts.len(), 1, "the `$` in its regex must not end the body: {stmts:?}");
     }
 
     #[test]

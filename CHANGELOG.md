@@ -13,7 +13,14 @@ from the same version number.
   Its unique index used to stay behind, so an `Exclusive` that gained a
   pointer went on refusing the rows the wider key allows. An `Exclusive`
   renumbered by a removal in front of it has its index renamed to match, so
-  a later removal still finds it.
+  a later removal still finds it. A database that holds such an index under
+  an older name — an earlier position's, or the auto-name of a dumped
+  schema — has it found when the migration is applied, by its columns, and
+  renamed first; a unique index with a name Pylon never generates is left
+  alone. A database that removed or changed an `Exclusive` on an earlier
+  version may still hold the old unique index, which no migration will
+  drop: look for unique indexes named `<Type>_<pointers>_<n>_key` that no
+  `Exclusive` declares, and drop them by hand.
 
 ## 0.13.0 — 2026-12-10
 
