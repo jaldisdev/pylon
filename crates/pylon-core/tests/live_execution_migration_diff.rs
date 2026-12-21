@@ -760,6 +760,113 @@ async fn an_export_installed_exclusive_index_carries_the_diffs_name() {
         .unwrap();
 }
 
+/// A `Tool` whose exclusive is the pointer list given — the two revisions of
+/// an exclusive that gains a pointer.
+fn widened_exclusive_schema(module: &str, exclusive: &[&str]) -> SchemaDescriptor {
+    let mut schema = exclusive_schema(module, "exists(.ended_at)");
+    let t = &mut schema.types[0];
+    t.name = "Tool".into();
+    t.table = "Tool".into();
+    t.properties = vec![
+        id_prop(),
+        text_prop("installation"),
+        PropertyDescriptor {
+            nullable: true,
+            ..text_prop("account")
+        },
+        text_prop("name"),
+    ];
+    t.constraints = vec![TypeConstraint::Exclusive {
+        pointers: exclusive.iter().map(|p| p.to_string()).collect(),
+        unless: None,
+    }];
+    schema
+}
+
+async fn tool_unique_index_defs(pool: &pylon_pgcon::PgPool, module: &str) -> Vec<String> {
+    let rows = pool
+        .query_typed(
+            &format!(
+                "SELECT (indexdef)::text FROM pg_indexes \
+                 WHERE schemaname = '{module}' AND tablename = 'Tool' ORDER BY indexname"
+            ),
+            &[],
+            &ExtensionOids::default(),
+        )
+        .await
+        .unwrap();
+    rows.iter()
+        .map(|row| match row {
+            DecodedValue::Str(s) => s.clone(),
+            other => panic!("expected an index definition, got {other:?}"),
+        })
+        .filter(|def| def.contains("UNIQUE") && !def.contains("(id)"))
+        .collect()
+}
+
+/// An exclusive that gains a pointer used to leave its old index behind: the
+/// create pass built the wider one, nothing dropped the narrower one, and it
+/// went on refusing exactly the rows the change was made to allow.
+#[tokio::test]
+#[ignore = "requires a live Postgres via PYLON_PGCON_TEST_DSN"]
+async fn an_exclusive_gaining_a_pointer_drops_its_old_index() {
+    let module = unique_module("live_migdiff_widen");
+    let before = widened_exclusive_schema(&module, &["installation", "name"]);
+    let after = widened_exclusive_schema(&module, &["installation", "account", "name"]);
+
+    let pool = test_pool().await;
+    pool.batch_execute(&pylon_core::stdlib::export_stdlib()).await.unwrap();
+    let steps = diff_schema_steps(&before, &pylon_core::diff::DbState::default(), &HashMap::new()).unwrap();
+    for step in &steps {
+        for op in step.resolved_ddl(&HashMap::new()) {
+            pool.batch_execute(&op.sql).await.unwrap();
+        }
+    }
+
+    // What `migration create` writes: the main diff, then the amendments.
+    // Only this fixture's module — every other live suite's leftover schema
+    // is in a full-database diff too.
+    let live = pylon_core::introspect::introspect_db_state(&pool).await.unwrap();
+    let mut ops: Vec<String> = diff_schema_steps(&after, &live, &HashMap::new())
+        .unwrap()
+        .iter()
+        .flat_map(|step| step.resolved_ddl(&HashMap::new()))
+        .map(|op| op.sql)
+        .filter(|sql| sql.contains(&module))
+        .collect();
+    ops.extend(
+        index_amendment_ops(&after, Some(&before), true)
+            .into_iter()
+            .map(|op| op.sql),
+    );
+    for sql in &ops {
+        pool.batch_execute(sql).await.unwrap();
+    }
+
+    let unique = tool_unique_index_defs(&pool, &module).await;
+    assert_eq!(unique.len(), 1, "only the widened key should be left, got {unique:?}");
+    assert!(
+        unique[0].contains("Tool_installation_account_name_0_key"),
+        "got {unique:?}"
+    );
+
+    let insert = |account: &str| {
+        format!(r#"INSERT INTO "{module}"."Tool" (installation, account, name) VALUES ('i1', '{account}', 'search');"#)
+    };
+    pool.batch_execute(&insert("acc1")).await.unwrap();
+    pool.batch_execute(&insert("acc2"))
+        .await
+        .expect("same installation and name under another account is what the new key allows");
+    assert!(
+        pool.batch_execute(&insert("acc2")).await.is_err(),
+        "the widened key itself is still enforced"
+    );
+
+    pool.batch_execute(&format!("DROP SCHEMA IF EXISTS \"{module}\" CASCADE;"))
+        .await
+        .unwrap();
+}
+
 /// A `MaxLen`-carrying `str` property turning into an enum — the shape the
 /// jaldis schema uses for every string property, so this was every text →
 /// enum change in that codebase.

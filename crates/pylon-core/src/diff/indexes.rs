@@ -396,7 +396,7 @@ fn tx(sql: String) -> DiffOp {
 /// declaration, covering the changes the main diff does not see (see this
 /// module's own header for why it does not see them).
 ///
-/// Six cases, all keyed off `previous` rather than `DbState`:
+/// Seven cases, all keyed off `previous` rather than `DbState`:
 ///
 /// * A plain `Index` that went away, or whose key, uniqueness or predicate
 ///   changed under the name the database already holds it under. Dropped,
@@ -407,6 +407,9 @@ fn tx(sql: String) -> DiffOp {
 ///   pointers. The main diff asks of a partial index only whether it *has* a
 ///   predicate, so the index kept the one it was built with and went on
 ///   enforcing the old rule.
+/// * A composite `Exclusive` that went away, including one replaced by an
+///   exclusive over a different pointer list, is dropped; one renumbered by
+///   a removal in front of it is renamed to its new position's name.
 ///
 /// * A `Postgres`-backed search index whose pointers or weights changed.
 ///   Its column is `GENERATED ALWAYS AS (…) STORED` and Postgres offers no
@@ -570,29 +573,104 @@ pub fn index_amendment_ops(
         // already being there: nothing was proposed, and the index went on
         // enforcing the predicate it was built with.
         //
-        // An exclusive that is gone, or one that is new, needs nothing here:
-        // the drop is the main diff's business (it has the table's real
-        // indexes to work from) and the create is the pass that already
-        // covers a missing one.
-        let prev_exclusives = exclusive_indexes(previous, prev_td);
-        for (pointers, name, now) in exclusive_indexes(target, td) {
-            let Some((_, prev_name, before)) = prev_exclusives.iter().find(|(p, _, _)| *p == pointers) else {
-                continue;
-            };
-            let (Some((body, predicate)), Some(before)) = (&now, before) else {
-                continue;
-            };
-            if before == &(body.clone(), predicate.clone()) {
-                continue;
+        // Nor does the main diff ever drop one: it has no drop pass, so an
+        // exclusive that was removed — or replaced by one over a different
+        // pointer list — left its index enforcing the old, narrower key.
+        //
+        // And because it settles one by columns, an exclusive renumbered by
+        // a removal in front of it keeps the name its old position gave it,
+        // which a later drop under the previous revision's name would miss.
+        // So a survivor whose name moved is renamed to the one it now has.
+        //
+        // Paired across revisions in two rounds, both by pointer list: the
+        // unchanged declarations first, so that of two exclusives sharing a
+        // pointer list the one that kept its `unless` is not mistaken for
+        // the one that changed, then whatever changed. A previous one left
+        // unpaired is gone; a new one left unpaired is the create pass's.
+        let prev_ex = exclusive_indexes(previous, prev_td);
+        let now_ex = exclusive_indexes(target, td);
+        let mut prev_taken = vec![false; prev_ex.len()];
+        let mut paired: Vec<Option<usize>> = vec![None; now_ex.len()];
+        for same_shape in [true, false] {
+            for (n, (pointers, _, shape)) in now_ex.iter().enumerate() {
+                if paired[n].is_some() || (same_shape && shape.is_none()) {
+                    continue;
+                }
+                let found = (0..prev_ex.len())
+                    .find(|&p| !prev_taken[p] && prev_ex[p].0 == *pointers && (!same_shape || prev_ex[p].2 == *shape));
+                if let Some(p) = found {
+                    prev_taken[p] = true;
+                    paired[n] = Some(p);
+                }
             }
-            // Dropped under the name the *previous* revision gave it, which
-            // is the one the database holds — renumbering can have moved the
-            // declaration since.
-            ops.push(drop_index(prev_name));
+        }
+
+        let mut renames: Vec<(&str, &str)> = Vec::new();
+        let mut creates: Vec<(&str, &str, &str)> = Vec::new();
+        // Dropped under the name the *previous* revision gave it, which is
+        // the one the database holds.
+        for (p, (_, prev_name, _)) in prev_ex.iter().enumerate() {
+            if !prev_taken[p] {
+                ops.push(drop_index(prev_name));
+            }
+        }
+        for (n, (pointers, name, now)) in now_ex.iter().enumerate() {
+            // One whose `unless` no longer compiles is left as it stands,
+            // since the create pass would skip it too.
+            let Some((body, predicate)) = now else {
+                continue;
+            };
+            match paired[n] {
+                Some(p) if prev_ex[p].2 == *now => {
+                    if prev_ex[p].1 != *name {
+                        renames.push((&prev_ex[p].1, name));
+                    }
+                }
+                Some(p) => {
+                    ops.push(drop_index(&prev_ex[p].1));
+                    creates.push((name, body, predicate));
+                }
+                // A new exclusive over a pointer list some previous one also
+                // had: the create pass may have taken that one's index for
+                // this one's (it asks of a predicate only whether there is
+                // one), so it would never be built.
+                None if prev_ex.iter().any(|(p, _, _)| p == pointers) => {
+                    creates.push((name, body, predicate));
+                }
+                None => {}
+            }
+        }
+
+        let rename = |from: &str, to: &str| {
+            tx(format!(
+                "ALTER INDEX IF EXISTS {} RENAME TO {};",
+                qn(&td.module, &super::capped_index_name(from.to_string())),
+                qi(&super::capped_index_name(to.to_string()))
+            ))
+        };
+        // Two survivors sharing a pointer list can swap positions, and so
+        // names; going through a name neither holds keeps one rename from
+        // landing on an index the other has yet to move off.
+        let chained = renames.iter().any(|(_, to)| renames.iter().any(|(from, _)| from == to));
+        if chained {
+            let parked: Vec<String> = renames.iter().map(|(_, to)| format!("{to}_renaming")).collect();
+            for ((from, _), park) in renames.iter().zip(&parked) {
+                ops.push(rename(from, park));
+            }
+            for ((_, to), park) in renames.iter().zip(&parked) {
+                ops.push(rename(park, to));
+            }
+        } else {
+            for (from, to) in &renames {
+                ops.push(rename(from, to));
+            }
+        }
+
+        for (name, body, predicate) in creates {
             ops.push(DiffOp {
                 sql: format!(
                     "CREATE UNIQUE INDEX {concurrently}IF NOT EXISTS {} ON {table} {body}{predicate};",
-                    qi(&super::capped_index_name(name)),
+                    qi(&super::capped_index_name(name.to_string())),
                 ),
                 non_transactional: for_migration,
             });
@@ -1172,5 +1250,140 @@ mod tests {
         let mut t = td("Product");
         t.vector_indexes = vec![vector(None, &["name"], 1024, "cosine")];
         assert!(index_amendment_ops(&schema(vec![t]), None, true).is_empty());
+    }
+
+    fn exclusive(pointers: &[&str], unless: Option<&str>) -> TypeConstraint {
+        TypeConstraint::Exclusive {
+            pointers: pointers.iter().map(|p| p.to_string()).collect(),
+            unless: unless.map(str::to_string),
+        }
+    }
+
+    fn with_exclusives(constraints: Vec<TypeConstraint>) -> TypeDescriptor {
+        let mut t = indexed_td("Tool", &["a", "b", "c", "ended_at"]);
+        t.constraints = constraints;
+        t
+    }
+
+    fn amend(before: TypeDescriptor, after: TypeDescriptor) -> Vec<String> {
+        index_amendment_ops(&schema(vec![after]), Some(&schema(vec![before])), true)
+            .into_iter()
+            .map(|op| op.sql)
+            .collect()
+    }
+
+    #[test]
+    fn an_exclusive_widened_by_a_new_pointer_drops_the_old_index() {
+        let sql = amend(
+            with_exclusives(vec![exclusive(&["a", "b"], None)]),
+            with_exclusives(vec![exclusive(&["a", "c", "b"], None)]),
+        );
+        assert_eq!(
+            sql,
+            vec![r#"DROP INDEX CONCURRENTLY IF EXISTS "public"."Tool_a_b_0_key";"#],
+            "the old key would go on refusing rows the new one allows; the new index is the create pass's"
+        );
+    }
+
+    #[test]
+    fn a_removed_exclusive_is_dropped() {
+        let sql = amend(
+            with_exclusives(vec![exclusive(&["a", "b"], None)]),
+            with_exclusives(vec![]),
+        );
+        assert_eq!(
+            sql,
+            vec![r#"DROP INDEX CONCURRENTLY IF EXISTS "public"."Tool_a_b_0_key";"#]
+        );
+    }
+
+    #[test]
+    fn an_exclusive_renumbered_by_a_removal_in_front_is_renamed() {
+        let sql = amend(
+            with_exclusives(vec![exclusive(&["a", "b"], None), exclusive(&["b", "c"], None)]),
+            with_exclusives(vec![exclusive(&["b", "c"], None)]),
+        );
+        assert_eq!(
+            sql,
+            vec![
+                r#"DROP INDEX CONCURRENTLY IF EXISTS "public"."Tool_a_b_0_key";"#,
+                r#"ALTER INDEX IF EXISTS "public"."Tool_b_c_1_key" RENAME TO "Tool_b_c_0_key";"#,
+            ],
+            "the survivor must carry the name a later drop will look for"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_exclusive_list_amends_nothing() {
+        let t = with_exclusives(vec![
+            exclusive(&["a", "b"], None),
+            exclusive(&["a", "b"], Some("exists(.ended_at)")),
+        ]);
+        assert!(amend(t.clone(), t).is_empty());
+    }
+
+    #[test]
+    fn of_two_exclusives_on_one_pointer_list_only_the_removed_one_goes() {
+        let sql = amend(
+            with_exclusives(vec![
+                exclusive(&["a", "b"], None),
+                exclusive(&["a", "b"], Some("exists(.ended_at)")),
+            ]),
+            with_exclusives(vec![exclusive(&["a", "b"], Some("exists(.ended_at)"))]),
+        );
+        assert_eq!(
+            sql,
+            vec![
+                r#"DROP INDEX CONCURRENTLY IF EXISTS "public"."Tool_a_b_0_key";"#,
+                r#"ALTER INDEX IF EXISTS "public"."Tool_a_b_1_key" RENAME TO "Tool_a_b_0_key";"#,
+            ],
+            "the partial one kept its predicate, so it is the one that stays"
+        );
+    }
+
+    #[test]
+    fn two_exclusives_on_one_pointer_list_can_swap_places() {
+        let sql = amend(
+            with_exclusives(vec![
+                exclusive(&["a", "b"], None),
+                exclusive(&["a", "b"], Some("exists(.ended_at)")),
+            ]),
+            with_exclusives(vec![
+                exclusive(&["a", "b"], Some("exists(.ended_at)")),
+                exclusive(&["a", "b"], None),
+            ]),
+        );
+        assert_eq!(
+            sql,
+            vec![
+                r#"ALTER INDEX IF EXISTS "public"."Tool_a_b_1_key" RENAME TO "Tool_a_b_0_key_renaming";"#,
+                r#"ALTER INDEX IF EXISTS "public"."Tool_a_b_0_key" RENAME TO "Tool_a_b_1_key_renaming";"#,
+                r#"ALTER INDEX IF EXISTS "public"."Tool_a_b_0_key_renaming" RENAME TO "Tool_a_b_0_key";"#,
+                r#"ALTER INDEX IF EXISTS "public"."Tool_a_b_1_key_renaming" RENAME TO "Tool_a_b_1_key";"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_second_exclusive_on_a_shared_pointer_list_is_built_by_this_pass() {
+        // The create pass reads the old partial index as this one's (both
+        // have *a* predicate), so this pass has to build it itself.
+        let sql = amend(
+            with_exclusives(vec![exclusive(&["a", "b"], Some("exists(.ended_at)"))]),
+            with_exclusives(vec![
+                exclusive(&["a", "b"], Some("exists(.c)")),
+                exclusive(&["a", "b"], Some("exists(.ended_at)")),
+            ]),
+        );
+        assert_eq!(sql.len(), 2, "got: {sql:?}");
+        assert_eq!(
+            sql[0],
+            r#"ALTER INDEX IF EXISTS "public"."Tool_a_b_0_key" RENAME TO "Tool_a_b_1_key";"#
+        );
+        assert!(
+            sql[1].starts_with(r#"CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "Tool_a_b_0_key""#)
+                && sql[1].contains(r#""c""#),
+            "got: {sql:?}"
+        );
     }
 }

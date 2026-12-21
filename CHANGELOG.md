@@ -4,6 +4,17 @@ Notable changes per release. Versions are shared across the whole workspace:
 the `pylon-db` Python distribution and every `pylon-db-*` crate are published
 from the same version number.
 
+## 0.14.0
+
+### Migrations
+
+* A removed composite `Exclusive` is dropped by `pylon migration create`,
+  including one replaced by an `Exclusive` over a different pointer list.
+  Its unique index used to stay behind, so an `Exclusive` that gained a
+  pointer went on refusing the rows the wider key allows. An `Exclusive`
+  renumbered by a removal in front of it has its index renamed to match, so
+  a later removal still finds it.
+
 ## 0.13.0 — 2026-12-10
 
 ### Command line
