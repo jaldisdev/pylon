@@ -55,6 +55,9 @@ jobs:
               sys.exit(f"Cargo.toml has {rust}, pyproject.toml has {python}")
           PY
 
+      - name: License headers
+        run: python scripts/check_license_headers.py
+
       - name: Install ruff
         run: pip install ruff
 

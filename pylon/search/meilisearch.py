@@ -1,7 +1,7 @@
 #
 # This source file is part of the Pylon open source project.
 #
-# Copyright (c) 2026 Jaldis B.V.
+# Copyright (c) 2026-present Jaldis B.V.
 #
 # Licensed under the MIT OR Apache-2.0 license (the "License");
 # you may not use this file except in compliance with the License.

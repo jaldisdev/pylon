@@ -70,6 +70,7 @@ cargo clippy -p pylon-py --lib -- -D warnings
 cargo fmt --check
 ruff check pylon tests
 ruff format --check pylon tests
+python scripts/check_license_headers.py
 ```
 
 **Why `--exclude pylon-py`:** PyO3 extension modules link against the
@@ -209,6 +210,37 @@ function out of persisted DDL or accept that its signature is frozen too.
 Write commit messages that explain *why*, not just *what* — the diff already
 shows what changed. In the PR description, note any behavior changes,
 migration considerations, and what you tested.
+
+## License header
+
+Every `.rs`, `.py` and `.pyi` file starts with this block, in that file's
+comment syntax (`//` for Rust, `#` for Python):
+
+```
+//
+// This source file is part of the Pylon open source project.
+//
+// Copyright (c) 2026-present Jaldis B.V.
+//
+// Licensed under the MIT OR Apache-2.0 license (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://opensource.org/licenses/MIT
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+```
+
+The year is always `2026-present`, the year the project started, not the
+year the file was created, so a new file's header is identical to every
+other one. `scripts/check_license_headers.py` enforces this in CI, along
+with the same copyright line in every `LICENSE-MIT`.
 
 ## License
 
